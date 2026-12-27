@@ -986,6 +986,7 @@ int run_folder(const char *folder, Options *opt) {
     qsort(names.items,names.count,sizeof(char*),iso_name_cmp);
 
     printf("3D Blu-ray ISO Repair v%s: %s %zu ISO%s in %s\n\n",BR3D_VERSION,opt->apply?"Repairing":"Scanning",names.count,plural(names.count),folder);
+    fflush(stdout);
 
     char **titles=xm(names.count*sizeof(char*));
     for(size_t i=0;i<names.count;i++){
@@ -998,7 +999,9 @@ int run_folder(const char *folder, Options *opt) {
     int n[L_COUNT]={0}, rows=0;
     for(size_t i=0;i<names.count;i++){
         char path[4096]; snprintf(path,sizeof(path),"%s/%s",folder,names.items[i]);
-        ui_live("[%zu/%zu] %s",i+1,names.count,titles[i]);
+        int bad=(int)i-n[L_OK]-n[L_SKIPPED]-n[L_FIXED];
+        if(bad) ui_live("[%zu/%zu, %d found] %s",i+1,names.count,bad,titles[i]);
+        else ui_live("[%zu/%zu] %s",i+1,names.count,titles[i]);
         Items l; memset(&l,0,sizeof(l));
         try_process_image(path,opt,&l);
         Label label=l.count?l.items[0].label:L_OK;

@@ -43,6 +43,14 @@ static void help(void) {
     printf("  -show-all             In folder mode, also list ISOs that have no issues\n");
 }
 
+/* Shells complete folder names with a slash, which stat() does not accept. A
+   backslash before the closing quote even turns the quote into part of the name. */
+static void trim_path(char *path) {
+    size_t n = strlen(path);
+    if (n && path[n-1]=='"') path[--n] = 0;
+    while (n>1 && (path[n-1]=='\\' || path[n-1]=='/') && path[n-2]!=':') path[--n] = 0;
+}
+
 static int is_dir(const char *path) {
     struct _stat64 st;
     if (_stat64(path, &st) != 0) return 0;
@@ -101,6 +109,7 @@ static int parse_args(int argc, char **argv, const char **input, Options *opt, i
             fprintf(stderr, "%s: error: unrecognized arguments: %s\n", PROG, a);
             return 2;
         } else if (*input == NULL) {
+            trim_path(argv[i]);
             *input = a;
         } else {
             usage_line(stderr);

@@ -142,7 +142,7 @@ If a `.udffix-undo.done` file already exists, archive it before running `-undo`;
 
 ### Folder mode
 
-A folder path processes every `.iso` file directly inside it and prints one row for each ISO that is not `OK`, with its worst problem and the number of others:
+A folder path processes every `.iso` file directly inside it and prints one row for each ISO that is not `OK`, with its worst problem and the number of others. Rows appear as soon as an ISO has been checked, and on a console the last line shows the current ISO and the number of findings so far:
 
 ```
 3D Blu-ray ISO Repair v0.3: Scanning 306 ISOs in D:\3D

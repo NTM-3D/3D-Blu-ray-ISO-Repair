@@ -815,7 +815,7 @@ static Node *load_node(Udf *u, int ref, uint32_t lbn, const char *name) {
     n->lbr = u64(n->buf, (n->tag==261)?64:72);
     n->ftype = n->buf[27];
     n->alloc = u16(n->buf,34) & 7;
-    if (n->hdr + n->ea + n->lad > BS) udf_error("%s: File entry larger than one block.", name?name:"?");
+    if ((uint64_t)n->hdr + n->ea + n->lad > BS) udf_error("%s: File entry larger than one block.", name?name:"?");
     n->adbytes_len = n->lad;
     n->adbytes = xmalloc(n->lad ? n->lad : 1);
     if (n->lad) memcpy(n->adbytes, n->buf + n->hdr + n->ea, n->lad);
@@ -839,6 +839,7 @@ static Node *load_node(Udf *u, int ref, uint32_t lbn, const char *name) {
                 ad.len = w & 0x3FFFFFFF;
                 ad.lbn = u32(cur,o+4);
                 if (n->alloc==1) ad.pref = u16(cur,o+8); else ad.pref = -1;
+                if (ad.len==0) break; /* a zero length ends the descriptor list */
                 if (ad.type==3) { cont=ad; cont_found=1; break; }
                 if (n->ads.count==n->ads.cap) { n->ads.cap = n->ads.cap? n->ads.cap*2:64; n->ads.items=xrealloc(n->ads.items,n->ads.cap*sizeof(Ad)); }
                 n->ads.items[n->ads.count++]=ad;
@@ -884,6 +885,10 @@ static Node *load_node(Udf *u, int ref, uint32_t lbn, const char *name) {
             }
             if (!blk) udf_error("%s: Allocation extent descriptor not found.", n->name);
             uint32_t adlen = u32(blk,20);
+            if (adlen > BS-24) {
+                free(blk);
+                udf_error("%s: Allocation extent descriptor has an invalid length (%u).", n->name, adlen);
+            }
             unsigned char *newcur = xmalloc(adlen ? adlen : 1);
             memcpy(newcur, blk+24, adlen);
             if (cur != n->adbytes) free(cur);

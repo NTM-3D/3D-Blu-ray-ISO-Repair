@@ -4,6 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+/* Plain setjmp. The default unwinds the stack through Windows, which can crash
+   in optimised code; C has nothing to unwind. */
+#ifndef __USE_MINGW_SETJMP_NON_SEH
+#define __USE_MINGW_SETJMP_NON_SEH
+#endif
 #include <setjmp.h>
 
 #define BS 2048

@@ -723,6 +723,9 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     }
     free(todos);
 
+    /* Growing the metadata moves the end of the image, so this comes last. */
+    if(!opt->skip_compat) rep->anchors_repaired=udf_repair_end_anchors(udf);
+
     /* After planning, so that damage a repair takes care of does not count. */
     check_image(udf,&streams_dir,!opt->no_data_check,rep);
 
@@ -762,7 +765,7 @@ static int worst_severity(Report *rep){
         PairStatus *p=&rep->pairs[i];
         if((report_pair_is_issue(p)||report_pair_is_blocking(p)) && p->severity>worst) worst=p->severity;
     }
-    if((rep->metadata_repaired||rep->metadata_fragmented) && worst<SEV_COMPAT) worst=SEV_COMPAT;
+    if((rep->metadata_repaired||rep->metadata_fragmented||rep->anchors_repaired) && worst<SEV_COMPAT) worst=SEV_COMPAT;
     return worst;
 }
 
@@ -794,6 +797,8 @@ static void print_single(const char *path,Image *img,Report *rep,Options *opt){
         if(rep->findings[i].severity==SEV_LOST){ printf("This image cannot be repaired; the disc has to be ripped again.\n"); break; }
     if(rep->metadata_repaired)
         printf("Metadata partition repair planned.\n");
+    if(rep->anchors_repaired)
+        printf("Volume anchor repair: %d anchor(s) at the end of the image are missing; some players need them.\n",rep->anchors_repaired);
     if(rep->metadata_fragmented)
         printf("Warning: fragmented metadata may be unsupported by some readers; automatic repair is unavailable.\n");
     print_repairs(rep,opt,SEV_BROKEN,"Broken, can be repaired");
@@ -935,7 +940,7 @@ static void process_image(const char *path,Options *opt,FolderResult *r){
         if(!map) rep->problems++;
     }
     int blocking=report_blocking_count(rep);
-    r->issues=report_issue_count(rep)+blocking+(int)rep->findings_count+!!rep->metadata_repaired+!!rep->metadata_fragmented;
+    r->issues=report_issue_count(rep)+blocking+(int)rep->findings_count+!!rep->metadata_repaired+!!rep->metadata_fragmented+!!rep->anchors_repaired;
     for(size_t i=0;i<rep->findings_count;i++) add_text(what,sizeof(what),rep->findings[i].text);
     for(int s=SEV_LOST;s>=SEV_COMPAT;s--){
         report_format_repair_counts(rep,s,"; ",counts,sizeof(counts));
@@ -946,6 +951,7 @@ static void process_image(const char *path,Options *opt,FolderResult *r){
         else add_text(what,sizeof(what),counts);
     }
     if(rep->metadata_repaired) add_text(what,sizeof(what),"Metadata partition repair");
+    if(rep->anchors_repaired) add_text(what,sizeof(what),"Volume anchor repair");
     if(rep->metadata_fragmented) add_text(what,sizeof(what),"Fragmented metadata needs review");
     if(blocking){ snprintf(counts,sizeof(counts),"%d clip pair(s) need manual repair",blocking); add_text(what,sizeof(what),counts); }
     if(msg[0]) add_text(what,sizeof(what),msg);

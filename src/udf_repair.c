@@ -4,7 +4,6 @@
 #include <stdlib.h>
 
 static void *xmalloc2(size_t n){ void*p=malloc(n?n:1); if(!p) udf_error("Out of memory."); return p; }
-static void *xrealloc2(void*p,size_t n){ void*q=realloc(p,n?n:1); if(!q) udf_error("Out of memory."); return q; }
 
 static int descriptor_valid(const unsigned char *data, int id) {
     uint16_t len = u16(data,10);
@@ -261,7 +260,14 @@ void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
     free(m->ext.lbn); free(m->ext.nb);
     m->ext.lbn = xmalloc2(sizeof(uint32_t)); m->ext.nb = xmalloc2(sizeof(uint32_t));
     m->ext.lbn[0] = (uint32_t)primary; m->ext.nb[0] = new_blocks;
-    m->ext.count = m->ext.cap = 1; m->blocks = blocks;
+    m->ext.count = m->ext.cap = 1;
+    if (m->used) {
+        unsigned char *used = realloc(m->used, blocks);
+        if (!used) udf_error("Out of memory.");
+        memset(used + m->used_len, 0, blocks - m->used_len);
+        m->used = used; m->used_len = blocks;
+    }
+    m->blocks = blocks;
     if (has_mirror) {
         free(m->mirror_ext.lbn); free(m->mirror_ext.nb);
         m->mirror_ext.lbn = xmalloc2(sizeof(uint32_t)); m->mirror_ext.nb = xmalloc2(sizeof(uint32_t));
@@ -280,28 +286,95 @@ void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
                (unsigned long long)add);
 }
 
+/* UDF wants two of three anchors: at sector 256, at the last sector, and 256
+   sectors before it. Restores the ones at the end if their place is empty and
+   outside the partition. */
+int udf_repair_end_anchors(Udf *u) {
+    uint64_t n = u->img->size/BS, end = 0;
+    if (u->img->size % BS || n < 514 || n > UINT32_MAX) return 0;
+    uint64_t at[2] = {n-1, n-257};
+    int present = 0, added = 0;
+    for (int i=0; i<2; i++) {
+        unsigned char *b = image_sector(u->img, at[i]);
+        if (descriptor_valid(b,2) && u32(b,12) == at[i]) present = 1;
+        free(b);
+    }
+    unsigned char *anchor = image_sector(u->img, 256);
+    int ok = !present && descriptor_valid(anchor,2) && u32(anchor,12) == 256;
+    for (int i=0; i<16; i++)
+        if (u->pd_valid[i] && (uint64_t)u->pd_start[i]+u->pd_length[i] > end) end = (uint64_t)u->pd_start[i]+u->pd_length[i];
+    for (int i=0; ok && i<2; i++) {
+        if (at[i] < end) continue;
+        unsigned char *b = image_sector(u->img, at[i]);
+        int k = 0;
+        while (k<BS && !b[k]) k++;
+        free(b);
+        if (k < BS) continue;
+        uint32_t loc = (uint32_t)at[i];
+        memcpy(anchor+12, &loc, 4);
+        seal(anchor, u16(anchor,10));
+        image_put(u->img, at[i], anchor);
+        added++;
+    }
+    free(anchor);
+    return added;
+}
+
+static void mark_used(Udf *u, int ref, uint32_t lbn, uint64_t count) {
+    PartMap *m = &u->maps[ref];
+    for (uint64_t i=lbn; i<lbn+count && i<m->used_len; i++) m->used[i] = 1;
+}
+
+/* Marks everything a directory tree occupies in metadata partition `ref`. */
+static void mark_tree(Udf *u, int ref, int nref, uint32_t lbn, int isdir, int depth) {
+    if (nref == ref) {
+        if (lbn >= u->maps[ref].used_len || u->maps[ref].used[lbn]) return;
+        mark_used(u, ref, lbn, 1);
+    }
+    if (depth > 32) return;
+    Node *n = udf_load(u, nref, lbn, "");
+    for (size_t i=0; i<n->chain.count; i++)
+        if (n->chain.items[i].ref == ref) mark_used(u, ref, n->chain.items[i].lbn, 1);
+    size_t count;
+    Extent *ex = extents_of(u, n, &count);
+    for (size_t i=0; ex && i<count; i++)
+        if (ex[i].ref == ref) mark_used(u, ref, ex[i].lbn, (ex[i].len+BS-1)/BS);
+    free(ex);
+    if (isdir) {
+        DirList l = udf_listdir(u, n);
+        for (size_t i=0; i<l.count; i++) mark_tree(u, ref, l.items[i].ref, l.items[i].lbn, l.items[i].isdir, depth+1);
+        free(l.items);
+    }
+    node_free(n);
+}
+
+static int block_empty(Udf *u, int ref, uint32_t lbn, int mirror) {
+    unsigned char *s = image_sector(u->img, udf_sector_of(u, ref, lbn, mirror));
+    int i = 0;
+    while (i<BS && !s[i]) i++;
+    free(s);
+    return i == BS;
+}
+
 uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Report *rep) {
     PartMap *m = &u->maps[ref];
     if (!(m->kind==1 && m->bitmap==0xFFFFFFFF)) udf_error("Unsupported allocation partition %d.", ref);
     uint32_t *got = xmalloc2((count?count:1)*sizeof(uint32_t));
     size_t gotn=0;
-    UintSet *used = &m->ro_used;
+    if (!m->used) {
+        m->used = xmalloc2(m->blocks); memset(m->used, 0, m->blocks);
+        m->used_len = m->blocks;
+        mark_tree(u, ref, u->root_ref, u->root_lbn, 1, 0);
+    }
     int try_pass=0;
     while (gotn < count) {
-        for (uint64_t lbn=0; lbn<m->blocks && gotn<count; lbn++) {
-            int isused=0;
-            for (size_t i=0;i<used->count;i++) if (used->vals[i]==(uint32_t)lbn) { isused=1; break; }
-            if (isused) continue;
-            uint64_t sec = udf_sector_of(u, ref, (uint32_t)lbn, 0);
-            unsigned char *s = image_sector(u->img, sec);
-            int zero=1;
-            for (int i=0;i<BS;i++) if (s[i]!=0) { zero=0; break; }
-            free(s);
-            if (zero) {
-                got[gotn++] = (uint32_t)lbn;
-                if (used->count==used->cap) { used->cap=used->cap?used->cap*2:64; used->vals=xrealloc2(used->vals,used->cap*sizeof(uint32_t)); }
-                used->vals[used->count++] = (uint32_t)lbn;
-            }
+        /* Without a bitmap, a block is free if nothing refers to it and it is
+           empty in both copies of the metadata. */
+        for (uint32_t lbn=0; lbn<m->blocks && gotn<count; lbn++) {
+            if (m->used[lbn] || !block_empty(u, ref, lbn, 0) ||
+                (m->has_mirror_ext && !block_empty(u, ref, lbn, 1))) continue;
+            got[gotn++] = lbn;
+            m->used[lbn] = 1;
         }
         if (gotn < count) {
             if (try_pass) break;
@@ -350,9 +423,6 @@ int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t l
     for (size_t i=0;i<n->chain.count;i++) {
         if (n->chain.items[i].ref == aed_ref && blocks_count < n_aed) {
             blocks[blocks_count++] = n->chain.items[i].lbn;
-            PartMap *mm = &u->maps[aed_ref];
-            if (mm->ro_used.count==mm->ro_used.cap) { mm->ro_used.cap=mm->ro_used.cap?mm->ro_used.cap*2:64; mm->ro_used.vals=xrealloc2(mm->ro_used.vals,mm->ro_used.cap*sizeof(uint32_t)); }
-            mm->ro_used.vals[mm->ro_used.count++] = n->chain.items[i].lbn;
         }
     }
     if (n_aed > blocks_count) {

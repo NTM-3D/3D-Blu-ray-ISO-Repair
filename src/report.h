@@ -27,6 +27,7 @@ struct Report {
     int problems;
     int metadata_repaired;
     int metadata_fragmented;
+    int anchors_repaired;
     PairStatus *pairs; size_t pairs_count, pairs_cap;
     ChangeRec *changes; size_t changes_count, changes_cap;
     char **fixed; size_t fixed_count, fixed_cap;

@@ -393,10 +393,7 @@ Udf *udf_create(Image *img) {
         uint64_t s = (s_idx==0)?256 : (s_idx==1)? (n>=257? n-257:0) : (n? n-1:0);
         if (s < n) {
             unsigned char *b = image_sector(img, s);
-            if (tag_id(b)==2 && u32(b,12)==s) {
-                u->anchors++;
-                if (!avdp) { avdp=b; continue; }
-            }
+            if (tag_id(b)==2 && u32(b,12)==s) { avdp=b; break; }
             free(b);
         }
     }
@@ -651,7 +648,7 @@ void udf_destroy(Udf *u) {
     for (size_t i=0;i<u->maps_count;i++) {
         free(u->maps[i].ext.lbn); free(u->maps[i].ext.nb);
         free(u->maps[i].mirror_ext.lbn); free(u->maps[i].mirror_ext.nb);
-        free(u->maps[i].ro_used.vals);
+        free(u->maps[i].used);
     }
     free(u->maps);
     free(u->pd_sectors);
@@ -718,7 +715,9 @@ void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data) {
         }
         if (ok) {
             unsigned char *mold = image_sector(u->img, msec);
-            if (udf_mirror_block_ok(old, mold)) image_put(u->img, msec, data);
+            if (!udf_mirror_block_ok(old, mold))
+                udf_error("The metadata mirror is damaged at block %u.", lbn);
+            image_put(u->img, msec, data);
             free(mold);
         }
     }

@@ -42,8 +42,6 @@ typedef struct { int ref; uint32_t lbn; uint64_t len; } Extent;
 
 typedef struct { uint32_t *lbn; uint32_t *nb; size_t count; size_t cap; } MetaExtentList;
 
-typedef struct { uint32_t *vals; size_t count; size_t cap; } UintSet;
-
 typedef struct {
     int kind; /* 0 phys, 1 meta */
     int part;
@@ -58,7 +56,8 @@ typedef struct {
     MetaExtentList mirror_ext;
     int has_mirror_ext;
     int phys_ref;
-    UintSet ro_used;
+    unsigned char *used; /* per metadata block; built on the first allocation */
+    uint64_t used_len;
 } PartMap;
 
 typedef struct {
@@ -108,7 +107,6 @@ typedef struct {
     PartMap *maps;
     size_t maps_count;
     size_t maps_cap;
-    int anchors; /* valid volume anchors, of three possible */
     int learned_aed_ref; /* -1 none */
     int mirror_warned;
     /* root */
@@ -147,6 +145,7 @@ int udf_sync_ok(Udf *u, int ref, uint32_t lbn);
 int udf_mirror_block_ok(const unsigned char *primary, const unsigned char *mirror);
 void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data);
 void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep);
+int udf_repair_end_anchors(Udf *u); /* returns the number of restored anchors */
 int udf_repair_overlapping_metadata(Udf *u, Report *rep);
 uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Report *rep);
 int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t length, int alloc, int counts_aed, Report *rep);

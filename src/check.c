@@ -87,7 +87,14 @@ void check_image(Udf *u, DirList *streams, int read_data, Report *rep) {
         if (u->pd_valid[i] && (uint64_t)u->pd_start[i]+u->pd_length[i] > n)
             report_finding(rep,SEV_LOST,"The image is cut off: %llu sectors are missing at the end",
                            (unsigned long long)((uint64_t)u->pd_start[i]+u->pd_length[i]-n));
-    if (u->anchors < 2)
+    int anchors = 0;
+    uint64_t at[3] = {256, n>=257?n-257:0, n?n-1:0};
+    for (int i=0;i<3;i++) {
+        unsigned char *b=image_sector(u->img,at[i]);
+        if (tag_id(b)==2 && u32(b,12)==at[i]) anchors++;
+        free(b);
+    }
+    if (anchors < 2)
         report_finding(rep,SEV_COMPAT,"Only one volume anchor is left; some players need the one at the end of the image");
     if (read_data) check_streams(u,streams,rep);
 }

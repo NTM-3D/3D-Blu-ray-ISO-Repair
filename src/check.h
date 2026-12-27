@@ -3,7 +3,8 @@
 #include "udf.h"
 #include "report.h"
 
-/* Image-wide checks: truncation, volume anchors, and samples of the stream data. */
+/* Image-wide checks: truncation, volume anchors, and samples of the stream data.
+   Sees staged repairs. */
 void check_image(Udf *u, DirList *streams, int read_data, Report *rep);
 
 /* Independent of the repair logic: a list of every file and where it is stored. */

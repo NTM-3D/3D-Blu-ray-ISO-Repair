@@ -515,8 +515,6 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     DirList ssif_dir = udf_listdir(udf, ssifd);
     DirList clip_dir = udf_listdir(udf, clipd);
 
-    check_image(udf,&streams_dir,!opt->no_data_check,rep);
-
     ClpiArr clpi; memset(&clpi,0,sizeof(clpi));
     for(size_t i=0;i<clip_dir.count;i++){
         if(!ends_with_ci(clip_dir.items[i].name,".CLPI")) continue;
@@ -705,6 +703,9 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         todo_free(t);
     }
     free(todos);
+
+    /* After planning, so that damage a repair takes care of does not count. */
+    check_image(udf,&streams_dir,!opt->no_data_check,rep);
 
     for(size_t i=0;i<ssif_stems.count;i++) free(ssif_stems.items[i]);
     free(ssif_stems.items);

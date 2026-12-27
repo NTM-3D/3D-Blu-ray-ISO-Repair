@@ -108,6 +108,7 @@ typedef struct {
     PartMap *maps;
     size_t maps_count;
     size_t maps_cap;
+    int anchors; /* valid volume anchors, of three possible */
     int learned_aed_ref; /* -1 none */
     int mirror_warned;
     /* root */
@@ -122,7 +123,7 @@ extern ErrCtx *g_err;
 void udf_error(const char *fmt, ...);
 
 /* Image */
-Image *image_open(const char *path, int rw);
+Image *image_open(const char *path); /* read-only; image_apply reopens it for writing */
 void image_close(Image *img);
 void image_grow(Image *img, uint64_t new_size);
 unsigned char *image_read(Image *img, uint64_t off, size_t n); /* caller frees */

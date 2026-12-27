@@ -17,7 +17,7 @@ void report_free(Report*r){
     free_strs(r->fixed, r->fixed_count);
     free_strs(r->realigned, r->realigned_count);
     free_strs(r->errors, r->errors_count);
-    free(r->rk); free(r);
+    free(r->rk); free(r->findings); free(r);
 }
 
 void report_say(Report *r, const char *fmt, ...) {
@@ -101,6 +101,18 @@ static void push_str(char ***arr, size_t *count, size_t *cap, const char *s) {
     (*arr)[(*count)++]=strdup(s?s:"");
 }
 
+void report_finding(Report *r, int severity, const char *fmt, ...) {
+    if (r->findings_count==r->findings_cap) {
+        r->findings_cap = r->findings_cap ? r->findings_cap*2 : 8;
+        r->findings = realloc(r->findings, r->findings_cap*sizeof(Finding));
+        if (!r->findings) udf_error("Out of memory.");
+    }
+    Finding *f=&r->findings[r->findings_count++];
+    va_list ap; va_start(ap,fmt); vsnprintf(f->text,sizeof(f->text),fmt,ap); va_end(ap);
+    f->severity=severity;
+    if (severity>=SEV_BROKEN) r->problems++;
+}
+
 void report_mark_fixed(Report *r, const char *name){ push_str(&r->fixed,&r->fixed_count,&r->fixed_cap,name); }
 void report_mark_realigned(Report *r, const char *stem){ push_str(&r->realigned,&r->realigned_count,&r->realigned_cap,stem); }
 
@@ -134,10 +146,10 @@ static int kindcmp(const void *a, const void *b) {
     return strcmp(ka->label,kb->label);
 }
 
-void report_format_repair_counts(Report *r, char *buf, size_t bufsize) {
+void report_format_repair_counts(Report *r, int severity, const char *sep, char *buf, size_t bufsize) {
     KindCount kinds[64]; size_t nk=0;
     for (size_t i=0;i<r->pairs_count;i++) {
-        if (!report_pair_is_issue(&r->pairs[i])) continue;
+        if (!report_pair_is_issue(&r->pairs[i]) || r->pairs[i].severity!=severity) continue;
         const char *label = report_repair_kind_get(r, r->pairs[i].stem);
         if (!label) label = "File table repair";
         size_t j;
@@ -148,7 +160,7 @@ void report_format_repair_counts(Report *r, char *buf, size_t bufsize) {
     buf[0]=0;
     size_t pos=0;
     for (size_t i=0;i<nk;i++) {
-        int wrote = snprintf(buf+pos, bufsize>pos?bufsize-pos:0, "%s%s: %d", i?"; ":"", kinds[i].label, kinds[i].count);
+        int wrote = snprintf(buf+pos, bufsize>pos?bufsize-pos:0, "%s%s: %d", i?sep:"", kinds[i].label, kinds[i].count);
         if (wrote<=0) break;
         pos += (size_t)wrote;
         if (pos>=bufsize) { pos=bufsize?bufsize-1:0; break; }

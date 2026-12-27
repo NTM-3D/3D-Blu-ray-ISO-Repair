@@ -1,6 +1,7 @@
 #include "repair.h"
 #include "report.h"
 #include "stream.h"
+#include "check.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -314,6 +315,7 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
             else if(d->state==CHUNK_VIEW_ENCRYPTED) n+=chunk_decrypt(u->img,v,p,&rs,s,len);
         }
         runs_free(&rs); runs_free(&rb); runs_free(&rd);
+        rep->decrypted+=n;
         report_say(rep,"  * %s: %zu encrypted sectors replaced by their decrypted copy",S->name,n);
         return;
     }
@@ -512,6 +514,8 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     DirList streams_dir = udf_listdir(udf, streams);
     DirList ssif_dir = udf_listdir(udf, ssifd);
     DirList clip_dir = udf_listdir(udf, clipd);
+
+    check_image(udf,&streams_dir,!opt->no_data_check,rep);
 
     ClpiArr clpi; memset(&clpi,0,sizeof(clpi));
     for(size_t i=0;i<clip_dir.count;i++){
@@ -725,68 +729,69 @@ static char *base_name(const char *path){
     return (char*)(b?b+1:path);
 }
 
+static const char *repair_label(Report *rep,const PairStatus *p){
+    const char *l=report_repair_kind_get(rep,p->stem);
+    return l?l:"File table repair";
+}
+
+/* Worst severity among everything that was found; -1 if the image is clean. */
+static int worst_severity(Report *rep){
+    int worst=-1;
+    for(size_t i=0;i<rep->findings_count;i++) if(rep->findings[i].severity>worst) worst=rep->findings[i].severity;
+    for(size_t i=0;i<rep->pairs_count;i++){
+        PairStatus *p=&rep->pairs[i];
+        if((report_pair_is_issue(p)||report_pair_is_blocking(p)) && p->severity>worst) worst=p->severity;
+    }
+    if((rep->metadata_repaired||rep->metadata_fragmented) && worst<SEV_COMPAT) worst=SEV_COMPAT;
+    return worst;
+}
+
+static void print_repairs(Report *rep,Options *opt,int severity,const char *title){
+    int n=0;
+    for(size_t i=0;i<rep->pairs_count;i++) if(report_pair_is_issue(&rep->pairs[i]) && rep->pairs[i].severity==severity) n++;
+    if(!n) return;
+    printf("%s: %d clip pair(s).\n",title,n);
+    if(opt->chatty){
+        for(size_t i=0;i<rep->pairs_count;i++){
+            PairStatus *p=&rep->pairs[i];
+            if(report_pair_is_issue(p) && p->severity==severity) printf("  %s / %s   %s\n",p->stem,p->dstem,repair_label(rep,p));
+        }
+        return;
+    }
+    char counts[1024]; report_format_repair_counts(rep,severity,"\n  ",counts,sizeof(counts));
+    printf("  %s\n",counts);
+}
+
 static void print_single(const char *path,Image *img,Report *rep,Options *opt){
     if(opt->chatty) printf("\n");
     printf("%s (",base_name(path));
     char sz[64]; fmt_size(img->orig_size,sz,sizeof(sz)); printf("%s)\n",sz);
-    printf("%zu clips, %zu playlists, %zu 3D clip pairs.\n",rep->clips_scanned,rep->playlists_scanned,rep->pairs_count);
+    printf("%zu clips, %zu playlists, %zu 3D clip pairs.\n\n",rep->clips_scanned,rep->playlists_scanned,rep->pairs_count);
 
-    int issues=report_issue_count(rep);
-    int blocking=report_blocking_count(rep);
-
-    printf("\n");
+    for(size_t i=0;i<rep->findings_count;i++)
+        printf("%s: %s.\n",rep->findings[i].severity==SEV_LOST?"Unrecoverable":"Compatibility",rep->findings[i].text);
+    for(size_t i=0;i<rep->findings_count;i++)
+        if(rep->findings[i].severity==SEV_LOST){ printf("This image cannot be repaired; the disc has to be ripped again.\n"); break; }
     if(rep->metadata_repaired)
         printf("Metadata partition repair planned.\n");
     if(rep->metadata_fragmented)
         printf("Warning: fragmented metadata may be unsupported by some readers; automatic repair is unavailable.\n");
-    if(opt->chatty){
-        if(issues){
-            printf("Repairable pairs\n");
-            for(size_t i=0;i<rep->pairs_count;i++){
-                PairStatus *p=&rep->pairs[i];
-                if(!report_pair_is_issue(p)) continue;
-                const char *label=report_repair_kind_get(rep,p->stem);
-                if(!label) label="File table repair";
-                printf("  %s / %s   %s\n",p->stem,p->dstem[0]?p->dstem:"-----",label);
-            }
+    print_repairs(rep,opt,SEV_BROKEN,"Broken, can be repaired");
+    print_repairs(rep,opt,SEV_COMPAT,"Intact, but laid out in a way some players dislike");
+    int blocking=report_blocking_count(rep);
+    if(blocking && !opt->chatty) printf("Needs manual repair: %d clip pair(s). Use -chatty for details.\n",blocking);
+    else if(blocking){
+        printf("Pairs needing manual repair\n");
+        for(size_t i=0;i<rep->pairs_count;i++){
+            PairStatus *p=&rep->pairs[i];
+            if(report_pair_is_blocking(p)) printf("  %s / %s   %s\n",p->stem,p->dstem[0]?p->dstem:"-----",p->status);
         }
-        if(blocking){
-            printf("Pairs needing manual repair\n");
-            for(size_t i=0;i<rep->pairs_count;i++){
-                PairStatus *p=&rep->pairs[i];
-                if(!report_pair_is_blocking(p)) continue;
-                printf("  %s / %s   %s\n",p->stem,p->dstem[0]?p->dstem:"-----",p->status);
-            }
-        }
-        if(!issues && !blocking && !rep->metadata_repaired && !rep->metadata_fragmented)
-            printf("No problems found.\n");
-    } else {
-        if(issues){
-            printf("%s: %d clip pair(s).\n",opt->apply?"Will repair":"Can repair",issues);
-            /* Sorted label counts. */
-            typedef struct { const char *label; int count; } KC;
-            KC kinds[64]; size_t nk=0;
-            for(size_t i=0;i<rep->pairs_count;i++){
-                if(!report_pair_is_issue(&rep->pairs[i])) continue;
-                const char *label=report_repair_kind_get(rep,rep->pairs[i].stem);
-                if(!label) label="File table repair";
-                size_t j; for(j=0;j<nk;j++) if(strcmp(kinds[j].label,label)==0){kinds[j].count++;break;}
-                if(j==nk && nk<64){ kinds[nk].label=label; kinds[nk].count=1; nk++; }
-            }
-            for(size_t i=1;i<nk;i++){ KC t=kinds[i]; size_t j=i; while(j>0&&strcmp(kinds[j-1].label,t.label)>0){kinds[j]=kinds[j-1];j--;} kinds[j]=t; }
-            for(size_t i=0;i<nk;i++) printf("  %s: %d\n",kinds[i].label,kinds[i].count);
-        }
-        if(blocking) printf("Needs manual repair: %d clip pair(s). Use -chatty for details.\n",blocking);
-        if(!issues && !blocking && !rep->metadata_repaired && !rep->metadata_fragmented)
-            printf("No problems found.\n");
     }
+    if(worst_severity(rep)<0) printf("No problems found.\n");
 
-    if(img->pending_count==0){
-        printf("\nNo changes were made.\n");
-        return;
-    }
-    printf("\n");
-    if(!opt->apply) printf("Run again with -apply to write the repairs.\n");
+    if(img->pending_count==0) printf("\nNo changes were made.\n");
+    else if(!opt->apply && !rep->problems) printf("\nRun again with -apply to write the repairs.\n");
+    else printf("\n");
 }
 
 static size_t set_realtime_stream_types(Udf *u, size_t *file_count, int patch) {
@@ -816,57 +821,72 @@ static size_t set_realtime_stream_types(Udf *u, size_t *file_count, int patch) {
     return mismatches;
 }
 
+/* Checks the staged repair against the image on disk before anything is
+   written. Returns the expected file map, or NULL with the reason in msg. */
+static FileMap *verify_staged(const char *path,Udf *udf,Report *rep,char *msg,size_t msgsize){
+    ErrCtx *saved=g_err, local;
+    FileMap *volatile map=NULL;
+    volatile int ok=0;
+    g_err=&local;
+    if(!setjmp(local.jb)){ map=filemap_create(udf); check_staged(path,udf,map,rep); ok=1; }
+    g_err=saved;
+    if(ok) return map;
+    snprintf(msg,msgsize,"%s",local.msg);
+    filemap_free(map);
+    return NULL;
+}
+
+/* Writes the staged sectors and checks the result from a fresh read. */
+static int write_and_verify(const char *path,Options *opt,Image *img,FileMap *expected,char *msg,size_t msgsize){
+    image_apply(img);
+    Image *img2=image_open(path);
+    Udf *udf2=udf_create(img2);
+    FileMap *found=filemap_create(udf2);
+    int ok=filemap_equal(expected,found,msg,msgsize);
+    filemap_free(found);
+    if(ok){
+        Options dry=*opt; dry.apply=0; dry.chatty=0;
+        Report *rep=analyse_iso(udf2,&dry);
+        size_t files=0;
+        if(rep->problems || img2->pending_count || (opt->realtime_streams && set_realtime_stream_types(udf2,&files,0))){
+            snprintf(msg,msgsize,"the analysis still reports issues"); ok=0;
+        }
+        report_free(rep);
+    }
+    udf_destroy(udf2); image_close(img2);
+    return ok;
+}
+
 int run_single(const char *path, Options *opt) {
-    Image *img=image_open(path,opt->apply);
+    Image *img=image_open(path);
     Udf *udf=udf_create(img);
     Report *rep=analyse_iso(udf,opt);
-    size_t stream_file_count=0;
-    size_t stream_type_mismatches=0;
     if(opt->realtime_streams) {
-        stream_type_mismatches=set_realtime_stream_types(udf,&stream_file_count,1);
-        printf("\nRealtimeFile UDF type: %zu of %zu stream file(s) %s.\n",
-               stream_type_mismatches,stream_file_count,
-               stream_type_mismatches ? "will be updated" : "already set");
+        size_t files=0, changed=set_realtime_stream_types(udf,&files,1);
+        printf("\nRealtimeFile UDF type: %zu of %zu stream file(s) %s.\n",changed,files,changed?"will be updated":"already set");
+    }
+    FileMap *map=NULL;
+    char msg[1024]="";
+    if(img->pending_count && !rep->problems){
+        map=verify_staged(path,udf,rep,msg,sizeof(msg));
+        if(!map) rep->problems++;
     }
     print_single(path,img,rep,opt);
+    if(msg[0]) printf("%s\n",msg);
 
-    int rc=0;
-    if(opt->apply && rep->problems){
+    int rc=rep->problems?1:0;
+    if(opt->apply && rep->problems)
         printf("Repair blocked by unresolved errors; no changes were written.\n");
-        report_free(rep); udf_destroy(udf); image_close(img);
-        return 1;
+    else if(opt->apply && img->pending_count){
+        printf("The planned changes were checked against the original image.\n");
+        if(write_and_verify(path,opt,img,map,msg,sizeof(msg)))
+            printf("Repairs written and verified.\n");
+        else {
+            printf("Verification after writing failed: %s.\nUse -undo to restore the image.\n",msg);
+            rc=1;
+        }
     }
-    if(img->pending_count==0){
-        rc=rep->problems?1:0;
-        report_free(rep); udf_destroy(udf); image_close(img);
-        return rc;
-    }
-    if(!opt->apply){
-        rc=rep->problems?1:0;
-        report_free(rep); udf_destroy(udf); image_close(img);
-        return rc;
-    }
-
-    image_apply(img);
-    printf("Repairs written successfully.\n");
-    printf("\nVerifying the repaired image...\n");
-    Image *img2=image_open(path,0);
-    Udf *udf2=udf_create(img2);
-    Options dry=*opt; dry.apply=0; dry.chatty=0;
-    Report *rep2=analyse_iso(udf2,&dry);
-    size_t verified_stream_files=0;
-    size_t remaining_stream_type_mismatches=opt->realtime_streams
-        ? set_realtime_stream_types(udf2,&verified_stream_files,0) : 0;
-    if(!rep2->problems && img2->pending_count==0 && remaining_stream_type_mismatches==0){
-        printf("All 3D clip pairs are consistent now.\n");
-        if(opt->realtime_streams)
-            printf("All %zu .m2ts/.ssif entries use RealtimeFile.\n",verified_stream_files);
-        rc=0;
-    } else {
-        printf("Verification found remaining issues. Run with -chatty for details.\n");
-        rc=1;
-    }
-    report_free(rep2); udf_destroy(udf2); image_close(img2);
+    filemap_free(map);
     report_free(rep); udf_destroy(udf); image_close(img);
     return rc;
 }
@@ -875,65 +895,59 @@ int run_single(const char *path, Options *opt) {
 /* Folder / batch mode                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Returns 0 on success, -1 if the image could not be read. */
-static int scan_folder_image(const char *path, Options *opt, int *issues, int *fixable, char *summary, size_t sumsize) {
-    ErrCtx *saved=g_err;
-    ErrCtx local;
-    int ok=1;
-    *issues=0; *fixable=0; summary[0]=0;
-    if(saved){ g_err=&local; if(setjmp(local.jb)) ok=0; }
-    if(!ok){ g_err=saved; snprintf(summary,sumsize,"%s",local.msg); return -1; }
+typedef struct { int issues, failed; char status[1024]; } FolderResult;
 
-    Image *img=image_open(path,0);
-    Udf *udf=udf_create(img);
-    Options dry=*opt; dry.apply=0; dry.chatty=0;
-    Report *rep=analyse_iso(udf,&dry);
-    int pair_issues=report_issue_count(rep);
-    int n_issues=pair_issues + !!rep->metadata_repaired + !!rep->metadata_fragmented;
-    int blocking=report_blocking_count(rep)+(int)rep->errors_count;
-    report_format_repair_counts(rep,summary,sumsize);
-    if(rep->metadata_repaired){
-        size_t used=strlen(summary);
-        snprintf(summary+used,sumsize-used,"%sMetadata partition repair",used?"; ":"");
-    }
-    if(rep->metadata_fragmented){
-        size_t used=strlen(summary);
-        snprintf(summary+used,sumsize-used,"%sFragmented metadata needs review",used?"; ":"");
-    }
-    if(summary[0]==0) snprintf(summary,sumsize,"Needs manual repair");
-    int fix=(n_issues>0 && blocking==0 && rep->problems==0 &&
-             !rep->metadata_fragmented && img->pending_count>0);
-    if(n_issues==0) snprintf(summary,sumsize,"Clean");
-    *issues=n_issues; *fixable=fix;
-    report_free(rep); udf_destroy(udf); image_close(img);
-    g_err=saved;
-    return 0;
+static void add_text(char *buf,size_t size,const char *text){
+    size_t used=strlen(buf);
+    snprintf(buf+used,size-used,"%s%s",used?"; ":"",text);
 }
 
-static int apply_folder_image(const char *path, Options *opt) {
-    ErrCtx *saved=g_err;
-    ErrCtx local;
-    int ok=1;
-    if(saved){ g_err=&local; if(setjmp(local.jb)){ ok=0; } }
-    if(!ok){ g_err=saved; return 0; }
-
-    Image *img=image_open(path,1);
+/* Scans one image and, if asked to and possible, repairs it. */
+static void process_image(const char *path,Options *opt,FolderResult *r){
+    Options quiet=*opt; quiet.chatty=0;
+    Image *img=image_open(path);
     Udf *udf=udf_create(img);
-    Options ap=*opt; ap.apply=1; ap.chatty=0;
-    Report *rep=analyse_iso(udf,&ap);
-    int good=0;
-    if(!rep->problems && img->pending_count>0){
-        image_apply(img);
-        Image *img2=image_open(path,0);
-        Udf *udf2=udf_create(img2);
-        Options dry=*opt; dry.apply=0; dry.chatty=0;
-        Report *rep2=analyse_iso(udf2,&dry);
-        good=(!rep2->problems && img2->pending_count==0);
-        report_free(rep2); udf_destroy(udf2); image_close(img2);
+    Report *rep=analyse_iso(udf,&quiet);
+    char what[768]="", counts[512], msg[1024]="";
+    FileMap *map=NULL;
+    if(img->pending_count && !rep->problems){
+        map=verify_staged(path,udf,rep,msg,sizeof(msg));
+        if(!map) rep->problems++;
     }
+    int blocking=report_blocking_count(rep);
+    r->issues=report_issue_count(rep)+blocking+(int)rep->findings_count+!!rep->metadata_repaired+!!rep->metadata_fragmented;
+    for(size_t i=0;i<rep->findings_count;i++) add_text(what,sizeof(what),rep->findings[i].text);
+    for(int s=SEV_LOST;s>=SEV_COMPAT;s--){
+        report_format_repair_counts(rep,s,"; ",counts,sizeof(counts));
+        if(counts[0]) add_text(what,sizeof(what),counts);
+    }
+    if(rep->metadata_repaired) add_text(what,sizeof(what),"Metadata partition repair");
+    if(rep->metadata_fragmented) add_text(what,sizeof(what),"Fragmented metadata needs review");
+    if(blocking){ snprintf(counts,sizeof(counts),"%d clip pair(s) need manual repair",blocking); add_text(what,sizeof(what),counts); }
+    if(msg[0]) add_text(what,sizeof(what),msg);
+
+    int worst=worst_severity(rep);
+    const char *verdict;
+    if(worst<0 && !rep->problems){ verdict="Clean"; r->issues=0; }
+    else if(worst==SEV_LOST) verdict="Unrecoverable";
+    else if(!map) verdict=worst==SEV_COMPAT && !rep->problems?"Compatibility only, no repair available":"Not fixable";
+    else if(!opt->apply) verdict=worst==SEV_COMPAT?"Compatibility only, fixable":"Fixable";
+    else if(write_and_verify(path,&quiet,img,map,msg,sizeof(msg))) verdict="Fixed";
+    else { verdict="Failed, use -undo"; add_text(what,sizeof(what),msg); r->failed=1; }
+    if(opt->apply && (worst==SEV_LOST || rep->problems)) r->failed=1;
+    snprintf(r->status,sizeof(r->status),"%s%s%s",verdict,what[0]?": ":"",what);
+    filemap_free(map);
     report_free(rep); udf_destroy(udf); image_close(img);
+}
+
+static int try_process_image(const char *path,Options *opt,FolderResult *r,char *msg,size_t msgsize){
+    ErrCtx *saved=g_err, local;
+    volatile int ok=0;
+    g_err=&local;
+    if(!setjmp(local.jb)){ process_image(path,opt,r); ok=1; }
     g_err=saved;
-    return good;
+    if(!ok) snprintf(msg,msgsize,"%s",local.msg);
+    return ok;
 }
 
 static int iso_name_cmp(const void *a,const void *b){ return strcmp(*(const char**)a,*(const char**)b); }
@@ -971,31 +985,16 @@ int run_folder(const char *folder, Options *opt) {
     for(size_t i=0;i<names.count;i++){
         const char *name=names.items[i];
         char path[4096]; snprintf(path,sizeof(path),"%s/%s",folder,name);
-        int n_issues=0,fixable=0;
-        char summary[1024];
-        int scan=scan_folder_image(path,opt,&n_issues,&fixable,summary,sizeof(summary));
-        if(scan<0){
-            printf("%-*s  %6s  Unreadable (%s)\n",width,name,"--",summary);
+        FolderResult r; memset(&r,0,sizeof(r));
+        char msg[1024];
+        if(try_process_image(path,opt,&r,msg,sizeof(msg))){
+            failed+=r.failed;
+            if(r.issues || opt->show_all) printf("%-*s  %6d  %s\n",width,name,r.issues,r.status);
+        } else {
             failed++;
-            continue;
+            printf("%-*s  %6s  Error: %s\n",width,name,"--",msg);
         }
-        if(n_issues==0){
-            if(opt->show_all) printf("%-*s  %6d  Clean\n",width,name,0);
-            continue;
-        }
-        if(!opt->apply){
-            const char *verdict=fixable?"Fixable":"Not fixable";
-            printf("%-*s  %6d  %s: %s\n",width,name,n_issues,verdict,summary);
-            continue;
-        }
-        if(!fixable){
-            printf("%-*s  %6d  Not fixable - left untouched: %s\n",width,name,n_issues,summary);
-            failed++;
-            continue;
-        }
-        int ok=apply_folder_image(path,opt);
-        if(ok) printf("%-*s  %6d  Fixed: %s\n",width,name,n_issues,summary);
-        else { printf("%-*s  %6d  Failed - left recoverable via undo\n",width,name,n_issues); failed++; }
+        fflush(stdout);
     }
 
     for(size_t i=0;i<names.count;i++) free(names.items[i]);

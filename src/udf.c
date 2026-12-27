@@ -67,11 +67,11 @@ void seal(unsigned char *buf, size_t crclen) {
 }
 
 /* Image */
-Image *image_open(const char *path, int rw) {
+Image *image_open(const char *path) {
     Image *img = xmalloc(sizeof(Image));
     memset(img,0,sizeof(Image));
     img->path = strdup(path);
-    img->f = fopen(path, rw ? "r+b" : "rb");
+    img->f = fopen(path, "rb");
     if (!img->f) { udf_error("Cannot open %s", path); }
     if (_fseeki64(img->f, 0, SEEK_END) != 0) udf_error("Cannot determine image size.");
     long long length = _ftelli64(img->f);
@@ -235,6 +235,10 @@ int image_apply(Image *img) {
     int path_len = snprintf(jpath, sizeof(jpath), "%s.udffix-undo", img->path);
     if (path_len < 0 || (size_t)path_len >= sizeof(jpath) || img->pending_count > UINT32_MAX)
         udf_error("Cannot create undo journal: path or sector count is too large.");
+    FILE *rw = fopen(img->path, "r+b");
+    if (!rw) udf_error("Cannot open %s for writing.", img->path);
+    fclose(img->f);
+    img->f = rw;
     int fd = -1;
     if (_sopen_s(&fd, jpath, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
                  _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0)
@@ -389,7 +393,10 @@ Udf *udf_create(Image *img) {
         uint64_t s = (s_idx==0)?256 : (s_idx==1)? (n>=257? n-257:0) : (n? n-1:0);
         if (s < n) {
             unsigned char *b = image_sector(img, s);
-            if (tag_id(b)==2) { avdp=b; break; }
+            if (tag_id(b)==2 && u32(b,12)==s) {
+                u->anchors++;
+                if (!avdp) { avdp=b; continue; }
+            }
             free(b);
         }
     }

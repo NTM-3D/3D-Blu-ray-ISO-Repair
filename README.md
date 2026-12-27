@@ -40,7 +40,7 @@ or manually:
 ```
 windres src/version.rc -O coff -o src/version_rc.o
 gcc -O2 -std=c11 -Wall -Wextra -o 3d_bluray_iso_repair.exe \
-    src/udf.c src/udf_repair.c src/clpi.c src/repair.c src/report.c src/stream.c src/main.c src/version_rc.o
+    src/udf.c src/udf_repair.c src/clpi.c src/repair.c src/report.c src/stream.c src/check.c src/main.c src/version_rc.o
 ```
 
 On Windows the executable carries a `VERSIONINFO` resource from `src/version.rc`. `build.bat` needs `gcc` and `windres` on `PATH`, or the `CC` and `RC` environment variables pointing to them.

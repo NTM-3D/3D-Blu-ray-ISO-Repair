@@ -26,7 +26,7 @@ if errorlevel 1 (
     exit /b 1
 )
 "%CC%" -O2 -std=c11 -Wall -Wextra -o 3d_bluray_iso_repair_v%VER%.exe ^
-    src\udf.c src\udf_repair.c src\clpi.c src\repair.c src\report.c src\stream.c src\main.c src\version_rc.o
+    src\udf.c src\udf_repair.c src\clpi.c src\repair.c src\report.c src\stream.c src\check.c src\main.c src\version_rc.o
 if errorlevel 1 (
     echo Build failed.
     exit /b 1

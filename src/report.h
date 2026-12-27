@@ -9,54 +9,42 @@ typedef enum {
     SEV_LOST    /* data is missing from the image and cannot be restored */
 } Severity;
 
-typedef struct { char stem[64]; char dstem[64]; char status[160]; int severity; } PairStatus;
+typedef enum { PS_OK, PS_SKIPPED, PS_FIXABLE, PS_FAILED } PairState;
+
+typedef enum { PK_CUT, PK_SSIF_CUT, PK_ENCRYPTED, PK_DAMAGED, PK_COPY, PK_LAYOUT, PK_COUNT } PairKind;
 
 typedef struct {
-    char name[128];
-    uint64_t old_size, new_size;
-    size_t n_extents, n_aed;
-} ChangeRec;
-
-typedef struct { char stem[64]; char label[128]; } RepairKindRec;
+    char stem[64], dstem[64];
+    PairState state;
+    PairKind kind;       /* if fixable */
+    int severity;
+    int main_movie;
+    uint64_t bytes;      /* size of both views */
+    uint64_t have, want; /* readable and expected size of an incomplete file */
+    char reason[256];    /* if skipped or failed */
+    char change[256];    /* what the repair does */
+} PairStatus;
 
 /* Something wrong with the image as a whole. */
-typedef struct { char text[160]; int severity; } Finding;
+typedef struct { char text[256]; int severity; } Finding;
 
-struct Report {
-    int chatty;
-    int problems;
+typedef struct { char **items; size_t count, cap; } Names;
+
+typedef struct {
+    int problems; /* findings that keep the image from being repaired */
     int metadata_repaired;
-    int metadata_fragmented;
-    int anchors_repaired;
+    int anchors_missing; /* that can be restored */
     PairStatus *pairs; size_t pairs_count, pairs_cap;
-    ChangeRec *changes; size_t changes_count, changes_cap;
-    char **fixed; size_t fixed_count, fixed_cap;
-    char **realigned; size_t realigned_count, realigned_cap;
-    char **errors; size_t errors_count, errors_cap;
-    RepairKindRec *rk; size_t rk_count, rk_cap;
-    size_t clips_scanned, playlists_scanned;
-    size_t plain_streams; /* stream files without the RealtimeFile type */
-    size_t decrypted; /* staged sectors that replace encrypted data */
     Finding *findings; size_t findings_count, findings_cap;
-};
+    Names fixed; /* files with a staged change */
+    Names damaged, bad_2d, no_ssif;
+    size_t decrypted; /* staged sectors that replace encrypted data */
+} Report;
 
-Report *report_create(int chatty);
+Report *report_create(void);
 void report_free(Report *r);
-void report_say(Report *r, const char *fmt, ...);
-void report_pair_status(Report *r, const char *stem, const char *dstem, const char *status, int severity);
-void report_pair_set_status(Report *r, const char *stem, const char *status);
-void report_change(Report *r, const char *name, uint64_t old_size, uint64_t new_size, size_t n_extents, size_t n_aed);
-void report_repair_kind(Report *r, const char *stem, const char *label);
-const char *report_repair_kind_get(Report *r, const char *stem);
+PairStatus *report_pair(Report *r, const char *stem, const char *dstem, PairState state, int severity, const char *reason);
 void report_finding(Report *r, int severity, const char *fmt, ...);
-void report_mark_fixed(Report *r, const char *name);
-void report_mark_realigned(Report *r, const char *stem);
-int report_is_realigned(Report *r, const char *stem);
-void report_add_error(Report *r, const char *fmt, ...);
-int report_issue_count(Report *r);
-int report_blocking_count(Report *r);
-int report_pair_is_issue(const PairStatus *p);
-int report_pair_is_blocking(const PairStatus *p);
-/* Format "label: count<sep>label: count" in label order, for one severity. */
-void report_format_repair_counts(Report *r, int severity, const char *sep, char *buf, size_t bufsize);
+void names_add(Names *n, const char *name);
+void names_cut(Names *n, size_t count);
 #endif

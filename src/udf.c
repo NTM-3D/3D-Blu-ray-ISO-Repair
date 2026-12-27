@@ -407,7 +407,7 @@ Udf *udf_create(Image *img) {
             free(b);
         }
     }
-    if (!avdp) udf_error("No UDF anchor volume descriptor found. Is this a valid 3D Blu-ray ISO?");
+    if (!avdp) udf_error("Not a valid Blu-ray ISO: No UDF file system found.");
     uint32_t mlen = u32(avdp,16);
     uint32_t mloc = u32(avdp,20);
     /* parse VDS at mloc */

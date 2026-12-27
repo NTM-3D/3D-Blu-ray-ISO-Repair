@@ -2,6 +2,8 @@
 #include "report.h"
 #include "stream.h"
 #include "check.h"
+#include "output.h"
+#include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,13 +24,6 @@ static int ends_with_ci(const char *s, const char *suf) {
 static DirEntry *find_entry(DirList *dl, const char *name) {
     for (size_t i=0;i<dl->count;i++) if (strcasecmp(dl->items[i].name,name)==0) return &dl->items[i];
     return NULL;
-}
-
-static void fmt_size(uint64_t n, char *buf, size_t bufsize) {
-    if (n >= (1ULL<<30)) snprintf(buf,bufsize,"%.2f GiB",(double)n/(1024.0*1024*1024));
-    else if (n >= (1ULL<<20)) snprintf(buf,bufsize,"%.2f MiB",(double)n/(1024.0*1024));
-    else if (n >= 1024) snprintf(buf,bufsize,"%.2f KiB",(double)n/1024.0);
-    else snprintf(buf,bufsize,"%llu bytes",(unsigned long long)n);
 }
 
 static Node *load_m2ts(Udf *u, DirList *streamdir, const char *stem) {
@@ -274,6 +269,8 @@ typedef struct {
     uint64_t *cB,*cD;
     int nB,nD;
     Compare cmp;       /* order and differing chunks */
+    PairKind kind;
+    size_t pair;       /* index into the report */
 } Todo;
 
 static void todo_free(Todo *t){
@@ -281,26 +278,45 @@ static void todo_free(Todo *t){
     free(t->cB); free(t->cD); compare_free(&t->cmp);
 }
 
-static void rewrite(Udf *u,Report *rep,Node *n,ExtArr *ex,uint64_t length,int alloc,int counts_aed){
-    for(size_t i=0;i<rep->fixed_count;i++)
-        if(strcasecmp(rep->fixed[i],n->name)==0) udf_error("%s is shared by several 3D clips that need different repairs.",n->name);
+/* Bytes of a file that its descriptors cover. */
+static uint64_t readable(const Node *n){
+    uint64_t sum=0;
+    for(size_t i=0;i<n->ads.count;i++) if(n->ads.items[i].type==0) sum+=n->ads.items[i].len;
+    return sum<n->info?sum:n->info;
+}
+
+static void add_change(PairStatus *p,const char *fmt,...){
+    size_t used=strlen(p->change);
+    if(used) used+=(size_t)snprintf(p->change+used,sizeof(p->change)-used,", ");
+    if(used>=sizeof(p->change)) return;
+    va_list ap; va_start(ap,fmt); vsnprintf(p->change+used,sizeof(p->change)-used,fmt,ap); va_end(ap);
+}
+
+static void rewrite(Udf *u,Report *rep,PairStatus *p,const char *part,Node *n,ExtArr *ex,uint64_t length,int alloc,int counts_aed){
+    for(size_t i=0;i<rep->fixed.count;i++)
+        if(strcasecmp(rep->fixed.items[i],n->name)==0) udf_error("%s is shared by several 3D clips that need different repairs",n->name);
     uint64_t sum=0; for(size_t i=0;i<ex->count;i++) sum+=ex->items[i].len;
-    if(sum!=length) udf_error("%s: Rebuilt extents do not sum to the file length.",n->name);
-    int n_aed=udf_rewrite_file(u,n,ex->items,ex->count,length,alloc,counts_aed,rep);
-    char oldsz[64],newsz[64]; fmt_size(n->info,oldsz,sizeof(oldsz)); fmt_size(length,newsz,sizeof(newsz));
-    report_say(rep,"  * %s: %s -> %s (%zu -> %zu extents, %d descriptor block(s))",n->name,oldsz,newsz,n->ads.count,ex->count,n_aed);
-    report_change(rep,n->name,n->info,length,ex->count,(size_t)n_aed);
-    report_mark_fixed(rep,n->name);
+    if(sum!=length) udf_error("%s: The rebuilt extents do not add up to the file length",n->name);
+    uint64_t had=readable(n);
+    udf_rewrite_file(u,n,ex->items,ex->count,length,alloc,counts_aed);
+    if(had!=length){
+        char was[64],now[64]; fmt_size(had,was,sizeof(was)); fmt_size(length,now,sizeof(now));
+        add_change(p,"%s %s -> %s",part,was,now);
+    }
+    else if(n->ads.count!=ex->count) add_change(p,"%s %zu -> %zu extents",part,n->ads.count,ex->count);
+    else add_change(p,"%s %zu extent%s moved",part,ex->count,plural(ex->count));
+    names_add(&rep->fixed,n->name);
 }
 
 static void plan_pair(Udf *u,Report *rep,Todo *t){
+    PairStatus *p=&rep->pairs[t->pair];
+    p->change[0]=0;
     Node *S=t->S;
     if(S->alloc!=0 && S->alloc!=1) udf_error("Reference file uses embedded allocation.");
     int counts_aed=S->chain.count>0 && S->lbr==(S->info+BS-1)/BS+S->chain.count;
     uint64_t eB=0,eD=0;
     for(int i=0;i<t->nB;i++) eB+=t->cB[i];
     for(int i=0;i<t->nD;i++) eD+=t->cD[i];
-    report_say(rep,"   Interleaving chunk order: %c,%c",t->cmp.order[0],t->cmp.order[1]);
 
     if(t->fix&FIX_DECRYPT){
         RunList rs,rb,rd;
@@ -309,26 +325,25 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
         for(size_t i=0;i<t->cmp.count;i++){
             Diff *d=&t->cmp.diffs[i];
             const RunList *v=d->c.key=='B'?&rb:&rd;
-            uint64_t s=d->c.spos/BS, p=d->c.vpos/BS, len=sectors(d->c.size);
-            if(d->state==CHUNK_SSIF_ENCRYPTED) n+=chunk_decrypt(u->img,&rs,s,v,p,len);
-            else if(d->state==CHUNK_VIEW_ENCRYPTED) n+=chunk_decrypt(u->img,v,p,&rs,s,len);
+            uint64_t s=d->c.spos/BS, at=d->c.vpos/BS, len=sectors(d->c.size);
+            if(d->state==CHUNK_SSIF_ENCRYPTED) n+=chunk_decrypt(u->img,&rs,s,v,at,len);
+            else if(d->state==CHUNK_VIEW_ENCRYPTED) n+=chunk_decrypt(u->img,v,at,&rs,s,len);
         }
         runs_free(&rs); runs_free(&rb); runs_free(&rd);
         rep->decrypted+=n;
-        report_say(rep,"  * %s: %zu encrypted sectors replaced by their decrypted copy",S->name,n);
-        if(t->fix==FIX_DECRYPT){ report_repair_kind(rep,t->stem,"Encrypted block repair"); return; }
+        add_change(p,"%zu sectors decrypted",n);
+        if(t->fix==FIX_DECRYPT) return;
     }
 
     size_t exS_count=0;
     Extent *exS=extents_of(u,S,&exS_count);
 
     if(t->fix&FIX_SSIF){
-        report_repair_kind(rep,t->stem,"SSIF file table repair");
         size_t ecB,ecD;
         Extent *exB=extents_of(u,t->B,&ecB), *exD=extents_of(u,t->D,&ecD);
         if(!exB||!exD) udf_error("Valid view-file allocations could not be read.");
         ExtArr newS=build_ssif_from_views(exB,ecB,exD,ecD,t->cB,t->nB,t->cD,t->nD,t->cmp.order);
-        rewrite(u,rep,S,&newS,eB+eD,S->alloc,counts_aed);
+        rewrite(u,rep,p,"SSIF",S,&newS,eB+eD,S->alloc,counts_aed);
         free(newS.items); free(exB); free(exD); free(exS);
         return;
     }
@@ -338,21 +353,18 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
     if(t->fix&FIX_REALIGN){
         ExtArr newS;
         if(build_aligned_ssif_extents(exS,exS_count,&l,&newS)){
-            report_repair_kind(rep,t->stem,"SSIF extent alignment repair");
-            rewrite(u,rep,S,&newS,S->info,S->alloc,counts_aed);
+            rewrite(u,rep,p,"SSIF",S,&newS,S->info,S->alloc,counts_aed);
             free(exS); exS=newS.items; exS_count=newS.count;
         } else if(t->fix==FIX_REALIGN) udf_error("Cannot build chunk-aligned SSIF extents.");
     }
-    if(t->fix&(FIX_BASE|FIX_DEP)) report_repair_kind(rep,t->stem,"Stream file table repair");
     if(t->fix&FIX_BASE){
         ExtArr e=build_view_from_ssif(exS,exS_count,&l,'B');
-        rewrite(u,rep,t->B,&e,eB,S->alloc,counts_aed); free(e.items);
+        rewrite(u,rep,p,"Base",t->B,&e,eB,S->alloc,counts_aed); free(e.items);
     }
     if(t->fix&FIX_DEP){
         ExtArr e=build_view_from_ssif(exS,exS_count,&l,'D');
-        rewrite(u,rep,t->D,&e,eD,S->alloc,counts_aed); free(e.items);
+        rewrite(u,rep,p,"Dependent",t->D,&e,eD,S->alloc,counts_aed); free(e.items);
     }
-    if(t->fix&FIX_DECRYPT) report_repair_kind(rep,t->stem,"Encrypted block repair");
     free(l.items); free(exS);
 }
 
@@ -360,9 +372,9 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
 /* Diagnosis                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Decides what is wrong with a pair. Sets t->fix and the severity, and returns
-   the status text. "Cannot repair" texts leave t->fix at 0. */
-static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int okD,int okS,int *severity){
+/* Decides what is wrong with a pair. Sets t->fix, its kind and the severity, or
+   returns why it cannot be repaired. t->fix is 0 for a pair without problems. */
+static const char *diagnose(Udf *u,Options *opt,Todo *t,int okB,int okD,int okS,int *severity){
     Image *img=u->img;
     int known=layout_known(t->nB,t->nD);
     RunList rs,rb,rd; memset(&rs,0,sizeof(rs)); memset(&rb,0,sizeof(rb)); memset(&rd,0,sizeof(rd));
@@ -371,22 +383,22 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
     /* Before a copy is given up for another, compare all of it. */
     int full=opt->apply||opt->full_check;
     *severity=SEV_BROKEN;
-    if(!t->B||!t->D) return "Cannot repair. A stream file is missing.";
+    if(!t->B||!t->D) return "A stream file is missing";
     if(okB) runs_of(u,t->B,&rb);
     if(okD) runs_of(u,t->D,&rd);
     if(okS) runs_of(u,t->S,&rs);
 
     if(!okS){
-        if(!okB||!okD) status="Cannot repair. No complete data source.";
-        else if(!known) status="Cannot repair. Unsupported asymmetric clip tables.";
-        else if(t->S->info>t->B->info+t->D->info) status="Cannot repair. The SSIF is larger than its clips.";
+        if(!okB||!okD) status="No complete data source";
+        else if(!known) status="Unsupported asymmetric clip tables";
+        else if(t->S->info>t->B->info+t->D->info) status="The SSIF is larger than its clips";
         else if(!opt->no_data_check && (stream_view_at(img,&rb,0,runs_total(&rb))!='B' || stream_view_at(img,&rd,0,runs_total(&rd))!='D'))
-            status="Cannot repair. The stream files do not hold the expected 3D views.";
+            status="The stream files do not hold the expected 3D views";
         else {
             /* The chunk stored first on the disc comes first in the SSIF. */
             strcpy(t->cmp.order,opt->order[0]?opt->order:rd.items[0].sec<rb.items[0].sec?"DB":"BD");
             t->fix=FIX_SSIF;
-            status="Needs repair.";
+            t->kind=PK_SSIF_CUT;
         }
         goto done;
     }
@@ -402,12 +414,12 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
     if(!shared){
         /* No common sectors to go by, so look at the data. */
         const char *found=NULL;
-        if(!known){ status="Cannot repair. Unsupported asymmetric clip tables."; goto done; }
+        if(!known){ status="Unsupported asymmetric clip tables"; goto done; }
         for(int o=0;o<2 && !found;o++){
             if(opt->order[0] && strcmp(opt->order,orders[o])) continue;
             if(opt->no_data_check || check_order(img,&rs,t->cB,t->nB,t->cD,t->nD,orders[o])==1) found=orders[o];
         }
-        if(!found){ status="Cannot repair. The SSIF does not hold both 3D views in a known order."; goto done; }
+        if(!found){ status="The SSIF does not hold both 3D views in a known order"; goto done; }
         compare_free(&t->cmp);
         if(okB&&okD) t->cmp=compare_sectors(&rs,&rb,&rd,t->cB,t->nB,t->cD,t->nD,found);
         strcpy(t->cmp.order,found);
@@ -419,7 +431,7 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
     if(!aligned){
         ExtArr e;
         if(build_aligned_ssif_extents(exS,ec,&l,&e)) free(e.items);
-        else { aligned=1; report_say(rep,"   Note: a chunk is stored in two places; extents left as they are."); }
+        else aligned=1; /* a chunk is stored in two places; leave it */
     }
     free(l.items); free(exS);
     int realign=aligned?0:FIX_REALIGN;
@@ -440,9 +452,9 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
                 else if(st==CHUNK_VIEW_BAD) t->fix|=k->key=='B'?FIX_BASE:FIX_DEP;
             }
             compare_free(&c);
-            if(worst!=CHUNK_SAME){ t->fix=0; status="Cannot repair. One stream file is incomplete and the SSIF does not match the other."; goto done; }
+            if(worst!=CHUNK_SAME){ t->fix=0; status="One stream file is incomplete and the SSIF does not match the other"; goto done; }
         }
-        status="Needs repair.";
+        t->kind=PK_CUT;
         goto done;
     }
 
@@ -457,33 +469,30 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
         if(d->state==CHUNK_VIEW_BAD) badviews|=side;
         copies|=side;
     }
-    if(t->cmp.count) report_say(rep,"   %zu chunk(s) are stored separately in the SSIF and the stream files.",t->cmp.count);
     /* Discs may store the last base chunks twice, once for 2D and once for
        3D playback, to shorten a jump. That is by design. */
     int authored=t->cmp.count==0 || (t->cmp.shared_b && !(copies&FIX_DEP));
-    int layout=opt->skip_compat?0:realign|(authored?0:copies);
-    if(count[CHUNK_CONFLICT]) status="Cannot repair. SSIF and stream files hold different data.";
-    else if(count[CHUNK_BOTH_BAD]){ status="Cannot repair. Stream data is damaged in both copies."; *severity=SEV_LOST; }
-    else if(count[CHUNK_SSIF_BAD]&&count[CHUNK_VIEW_BAD]) status="Cannot repair. SSIF and stream files are both damaged.";
+    int layout=realign|(authored?0:copies); /* optional, but part of any other repair */
+    if(count[CHUNK_CONFLICT]) status="SSIF and stream files hold different data";
+    else if(count[CHUNK_BOTH_BAD]){ status="Stream data is damaged in both copies"; *severity=SEV_LOST; }
+    else if(count[CHUNK_SSIF_BAD]&&count[CHUNK_VIEW_BAD]) status="SSIF and stream files are both damaged";
     else if(count[CHUNK_SSIF_BAD]+count[CHUNK_VIEW_BAD] && count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED])
-        status="Cannot repair. Stream data is both damaged and encrypted.";
-    else if(count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED]) t->fix=FIX_DECRYPT|layout;
-    else if(count[CHUNK_SSIF_BAD]) t->fix=FIX_SSIF;
-    else if(count[CHUNK_VIEW_BAD]) t->fix=realign|badviews|layout;
+        status="Stream data is both damaged and encrypted";
+    else if(count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED]) { t->fix=FIX_DECRYPT|layout; t->kind=PK_ENCRYPTED; }
+    else if(count[CHUNK_SSIF_BAD]) { t->fix=FIX_SSIF; t->kind=PK_DAMAGED; }
+    else if(count[CHUNK_VIEW_BAD]){ t->fix=badviews|layout; t->kind=PK_DAMAGED; }
     else {
         *severity=SEV_COMPAT;
         t->fix=layout;
-        if(!realign && authored) status="OK";
-        else if(!layout) status="Skipped. Compatibility difference only.";
+        t->kind=layout&(FIX_BASE|FIX_DEP)?PK_COPY:PK_LAYOUT;
     }
-    if(!status) status="Needs repair.";
 done:
     runs_free(&rs); runs_free(&rb); runs_free(&rd);
     return status;
 }
 
 /* The one dependent clip that belongs to an SSIF. Playlists can name several. */
-static Clpi *choose_dependent(Report *rep,PairArr *pairs,ClpiArr *clpi,const char *stem,Clpi *base,Node *S,char *out,size_t outsize,const char **why){
+static Clpi *choose_dependent(PairArr *pairs,ClpiArr *clpi,const char *stem,Clpi *base,Node *S,char *out,size_t outsize,PairState *state,const char **why){
     const char *fit=NULL,*only=NULL; int usable=0,named=0;
     for(size_t i=0;i<pairs->count;i++){
         if(strcasecmp(pairs->items[i].base,stem)) continue;
@@ -494,7 +503,7 @@ static Clpi *choose_dependent(Report *rep,PairArr *pairs,ClpiArr *clpi,const cha
         if(!fit && ((uint64_t)base->pkts+c->pkts)*PKT==S->info) fit=only;
     }
     if(!fit && usable==1) fit=only;
-    if(!fit && usable>1){ *why="Cannot repair. Several dependent clips, and none fits the SSIF."; return NULL; }
+    if(!fit && usable>1){ *state=PS_FAILED; *why="None of its dependent clips fits the SSIF"; return NULL; }
     if(!fit && !named){
         int n=0;
         for(size_t i=0;i<clpi->count;i++){
@@ -503,9 +512,8 @@ static Clpi *choose_dependent(Report *rep,PairArr *pairs,ClpiArr *clpi,const cha
             if(((uint64_t)base->pkts+c->pkts)*PKT==S->info){ fit=clpi->items[i].stem; n++; }
         }
         if(n!=1) fit=NULL;
-        else report_say(rep,"   Dependent clip %s identified from packet counts.",fit);
     }
-    if(!fit){ *why="Skipped. No dependent clip found."; return NULL; }
+    if(!fit){ *state=PS_SKIPPED; *why="No dependent clip found"; return NULL; }
     snprintf(out,outsize,"%s",fit);
     return clpi_find(clpi,fit);
 }
@@ -518,7 +526,6 @@ static int cmp_strp(const void *a,const void *b){ return strcmp(*(const char**)a
 
 /* Defects outside the SSIF pairs. They have no second copy to repair from. */
 static void check_clips(Udf *udf,DirList *streams,ClpiArr *clpi,PairArr *pairs,StrArr *ssif,Report *rep){
-    int wrong=0,missing=0;
     for(size_t i=0;i<clpi->count;i++){
         const char *stem=clpi->items[i].stem;
         int in3d=0;
@@ -526,31 +533,67 @@ static void check_clips(Udf *udf,DirList *streams,ClpiArr *clpi,PairArr *pairs,S
         if(in3d) continue;
         Node *n=load_m2ts(udf,streams,stem);
         if(!n) continue; /* discs do carry clip info without a stream */
-        if(!node_ok(udf,n,(uint64_t)clpi->items[i].c.pkts*PKT)){ wrong++; report_say(rep,"   2D clip %s.m2ts does not match its clip info",stem); }
+        if(!node_ok(udf,n,(uint64_t)clpi->items[i].c.pkts*PKT))names_add(&rep->bad_2d,stem);
         node_free(n);
     }
     for(size_t i=0;i<pairs->count;i++){
         int found=0;
         for(size_t k=0;k<ssif->count && !found;k++) found=!strcasecmp(ssif->items[k],pairs->items[i].base);
         for(size_t k=0;k<i && !found;k++) found=!strcasecmp(pairs->items[k].base,pairs->items[i].base);
-        if(!found){ missing++; report_say(rep,"   %s.ssif is missing",pairs->items[i].base); }
+        if(!found)names_add(&rep->no_ssif,pairs->items[i].base);
     }
-    if(wrong) report_finding(rep,SEV_BROKEN,"%d 2D clip(s) are incomplete or do not match their clip info",wrong);
-    if(missing) report_finding(rep,SEV_BROKEN,"%d SSIF file(s) that 3D playlists need are missing",missing);
+    size_t n;
+    if((n=rep->bad_2d.count)) report_finding(rep,SEV_LOST,"%zu incomplete 2D clip%s",n,plural(n));
+    if((n=rep->no_ssif.count)) report_finding(rep,SEV_LOST,"%zu SSIF file%s missing",n,plural(n));
 }
 
+/* The clip that makes up more than half of all 3D video, if there is one. */
+static void find_main_movie(Report *rep){
+    uint64_t total=0; PairStatus *big=NULL;
+    for(size_t i=0;i<rep->pairs_count;i++){
+        PairStatus *p=&rep->pairs[i];
+        total+=p->bytes;
+        if(!big || p->bytes>big->bytes) big=p;
+    }
+    if(big && big->bytes>total/2) big->main_movie=1;
+}
+
+/* Stages the change for one pair, or leaves everything as it was. */
+static void try_plan(Udf *udf,Report *rep,Todo *t){
+    ImageSnap snap; image_snapshot(udf->img,&snap);
+    size_t fixed=rep->fixed.count, decrypted=rep->decrypted;
+    ErrCtx *saved=g_err, local;
+    volatile int ok=0;
+    g_err=&local;
+    if(!setjmp(local.jb)){ plan_pair(udf,rep,t); ok=1; }
+    g_err=saved;
+    if(ok){ free(snap.pending); return; }
+    PairStatus *p=&rep->pairs[t->pair];
+    p->state=PS_FAILED;
+    snprintf(p->reason,sizeof(p->reason),"%.250s",local.msg);
+    size_t n=strlen(p->reason);
+    if(n && p->reason[n-1]=='.') p->reason[n-1]=0;
+    if(p->severity!=SEV_COMPAT) rep->problems++;
+    names_cut(&rep->fixed,fixed);
+    rep->decrypted=decrypted;
+    image_restore(udf->img,&snap);
+    udf_refresh(udf);
+}
+
+#define NOT_3D "Not a 3D Blu-ray"
+
 static Report *analyse_iso(Udf *udf, Options *opt) {
-    Report *rep = report_create(opt->chatty);
-    rep->metadata_repaired = udf_repair_overlapping_metadata(udf, rep);
+    Report *rep = report_create();
+    rep->metadata_repaired = udf_repair_overlapping_metadata(udf);
     if (udf->maps_count > 1 && udf->maps[1].kind == 1 && udf->maps[1].ext.count > 1)
-        rep->metadata_fragmented = 1;
+        report_finding(rep, SEV_COMPAT, "File system metadata is split up; some players cannot read it");
 
     Node *streams = udf_lookup_path(udf, "BDMV/STREAM");
     Node *ssifd = udf_lookup_path(udf, "BDMV/STREAM/SSIF");
     Node *clipd = udf_lookup_path(udf, "BDMV/CLIPINF");
     Node *pld = udf_lookup_path(udf, "BDMV/PLAYLIST");
-    if(!streams || !ssifd || !clipd)
-        udf_error("BDMV/STREAM, STREAM/SSIF or BDMV/CLIPINF not found. Is this a 3D Blu-ray?");
+    if(!streams || !clipd) udf_error(NOT_3D ": There is no BDMV/STREAM or BDMV/CLIPINF folder");
+    if(!ssifd) udf_error(NOT_3D ": There is no BDMV/STREAM/SSIF folder");
 
     DirList streams_dir = udf_listdir(udf, streams);
     DirList ssif_dir = udf_listdir(udf, ssifd);
@@ -582,12 +625,10 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     }
 
     PairArr pairs; memset(&pairs,0,sizeof(pairs));
-    size_t volatile playlists_count=0;
     if(pld){
         DirList pl_dir=udf_listdir(udf,pld);
         for(size_t volatile i=0;i<pl_dir.count;i++){
             if(!ends_with_ci(pl_dir.items[i].name,".MPLS")) continue;
-            playlists_count++;
             Node *volatile pn=NULL; unsigned char *volatile data=NULL; size_t len=0;
             ErrCtx *saved=g_err; ErrCtx local; int volatile ok=1;
             if(saved){
@@ -605,9 +646,6 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         free(pl_dir.items);
     }
 
-    rep->clips_scanned=clpi.count;
-    rep->playlists_scanned=playlists_count;
-
     StrArr ssif_stems; memset(&ssif_stems,0,sizeof(ssif_stems));
     for(size_t i=0;i<ssif_dir.count;i++){
         if(ends_with_ci(ssif_dir.items[i].name,".SSIF")){
@@ -618,18 +656,13 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     }
     qsort(ssif_stems.items,ssif_stems.count,sizeof(char*),cmp_strp);
 
-    report_say(rep,"Scanned %zu clip info files; found %zu SSIF files and %zu 3D playlist pairs.",clpi.count,ssif_stems.count,pairs.count);
-    report_say(rep,"");
-
     Todo *todos=NULL; size_t todo_count=0,todo_cap=0;
 
     for(size_t si=0;si<ssif_stems.count;si++){
         const char *stem=ssif_stems.items[si];
-        report_say(rep,"\n== %s.ssif",stem);
         Clpi *basec=clpi_find(&clpi,stem);
         if(!basec || basec->sp_count==0){
-            report_say(rep,"   No interleaving table in %s.clpi - skipped.",stem);
-            report_pair_status(rep,stem,NULL,"Skipped. No interleaving table.",SEV_COMPAT);
+            report_pair(rep,stem,NULL,PS_SKIPPED,SEV_COMPAT,"No interleaving table");
             continue;
         }
         char ssifname[256]; snprintf(ssifname,sizeof(ssifname),"%s.SSIF",stem);
@@ -639,11 +672,10 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
 
         char dbuf[64]; dbuf[0]=0;
         const char *why=NULL;
-        Clpi *depc=choose_dependent(rep,&pairs,&clpi,stem,basec,S,dbuf,sizeof(dbuf),&why);
+        PairState why_state=PS_SKIPPED;
+        Clpi *depc=choose_dependent(&pairs,&clpi,stem,basec,S,dbuf,sizeof(dbuf),&why_state,&why);
         if(!depc){
-            report_say(rep,"   %s",why);
-            report_pair_status(rep,stem,NULL,why,SEV_BROKEN);
-            if(why[0]=='C') rep->problems++;
+            report_pair(rep,stem,NULL,why_state,SEV_BROKEN,why);
             node_free(S);
             continue;
         }
@@ -651,7 +683,6 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         size_t nB=0,nD=0;
         uint64_t *cB=chunk_sizes(basec,&nB);
         uint64_t *cD=chunk_sizes(depc,&nD);
-        if(nB!=nD) report_say(rep,"   Asymmetric clip tables (%zu base, %zu dependent chunks).",nB,nD);
 
         int invalid=0;
         /* 192-byte packets fill sectors only in groups of 32, one aligned unit. */
@@ -663,9 +694,7 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         if(basec->sp[0]!=0) invalid=1;
         if(depc->sp[0]!=0) invalid=1;
         if(invalid){
-            report_say(rep,"   Extent tables are invalid - skipped.");
-            rep->problems++;
-            report_pair_status(rep,stem,dbuf,"Cannot repair. Invalid extent tables.",SEV_BROKEN);
+            report_pair(rep,stem,dbuf,PS_FAILED,SEV_BROKEN,"Invalid extent tables");
             free(cB); free(cD); node_free(S);
             continue;
         }
@@ -681,73 +710,42 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         int okD=node_ok(udf,D,eD);
         int okS=node_ok(udf,S,eS);
 
-        report_say(rep,"   Base %s.m2ts (%llu bytes expected), Dependent %s.m2ts (%llu), SSIF %llu",
-                   stem,(unsigned long long)eB,dbuf,(unsigned long long)eD,(unsigned long long)eS);
-        const char *labs[3]={"Base m2ts","Dependent m2ts","SSIF"};
-        Node *nodes[3]={B,D,S};
-        int oks[3]={okB,okD,okS};
-        for(int li=0;li<3;li++){
-            if(!nodes[li]){
-                report_say(rep,"   %-15s Missing",labs[li]);
-            } else {
-                char sz[64]; fmt_size(nodes[li]->info,sz,sizeof(sz));
-                report_say(rep,"   %-15s %s (%llu bytes), %zu descriptor(s) %s",labs[li],sz,
-                           (unsigned long long)nodes[li]->info,nodes[li]->ads.count,oks[li]?"OK":"<-- WRONG");
-            }
-        }
-        report_say(rep,"");
-
         Todo t; memset(&t,0,sizeof(t));
         snprintf(t.stem,sizeof(t.stem),"%s",stem); snprintf(t.dstem,sizeof(t.dstem),"%s",dbuf);
         t.B=B; t.D=D; t.S=S; t.cB=cB; t.cD=cD; t.nB=(int)nB; t.nD=(int)nD;
         int severity=SEV_BROKEN;
-        const char *status=diagnose(udf,opt,rep,&t,okB,okD,okS,&severity);
-        report_say(rep,"   %s",status);
-        report_pair_status(rep,stem,dbuf,status,severity);
-        if(!t.fix){
-            if(status[0]=='C') rep->problems++;
-            todo_free(&t);
-            continue;
-        }
+        const char *reason=diagnose(udf,opt,&t,okB,okD,okS,&severity);
+        PairStatus *ps=report_pair(rep,stem,dbuf,reason?PS_FAILED:t.fix?PS_FIXABLE:PS_OK,severity,reason);
+        ps->bytes=eS; ps->kind=t.kind;
+        if(t.fix && t.kind==PK_CUT){ ps->have=readable(okB?D:B); ps->want=okB?eD:eB; }
+        if(t.fix && t.kind==PK_SSIF_CUT){ ps->have=readable(S); ps->want=eS; }
+        t.pair=rep->pairs_count-1;
+        if(!t.fix){ todo_free(&t); continue; }
         if(todo_count==todo_cap){ todo_cap=todo_cap?todo_cap*2:16; todos=realloc(todos,todo_cap*sizeof(Todo)); if(!todos)udf_error("Out of memory."); }
         todos[todo_count++]=t;
     }
 
-    if(todo_count) report_say(rep,"%s",opt->apply?"\nApplying Repairs:":"\nPlanned Repairs:");
+    find_main_movie(rep);
 
-    for(size_t volatile ti=0;ti<todo_count;ti++){
-        Todo *t=&todos[ti];
-        report_say(rep,"\n  * Clip Pair: %s.m2ts / %s.m2ts",t->stem,t->dstem);
-        ImageSnap snap; image_snapshot(udf->img,&snap);
-        ErrCtx *saved=g_err;
-        ErrCtx local;
-        int volatile failed=0; char emsg[1024]; emsg[0]=0;
-        if(saved){
-            g_err=&local;
-            if(setjmp(local.jb)){ snprintf(emsg,sizeof(emsg),"%s",local.msg); failed=1; }
-            else plan_pair(udf,rep,t);
-            g_err=saved;
-        } else {
-            plan_pair(udf,rep,t);
-        }
-        if(!failed){
-            free(snap.pending);
-            report_pair_set_status(rep,t->stem,opt->apply?"Repaired.":"Can be repaired.");
-        } else {
-            report_say(rep,"   REFUSED: %s",emsg);
-            rep->problems++;
-            report_add_error(rep,"%s / %s: %s",t->stem,t->dstem,emsg);
-            image_restore(udf->img,&snap);
-            udf_refresh(udf);
-            char st[512]; snprintf(st,sizeof(st),"Cannot repair. %s",emsg);
-            report_pair_set_status(rep,t->stem,st);
-        }
-        todo_free(t);
-    }
-    free(todos);
+    /* Repairs first, so that optional changes cannot get in their way. */
+    for(size_t i=0;i<todo_count;i++)
+        if(rep->pairs[todos[i].pair].severity!=SEV_COMPAT) try_plan(udf,rep,&todos[i]);
 
+    /* Optional changes are planned even if they are not wanted, to know what
+       they would do, and then dropped. */
+    ImageSnap snap; image_snapshot(udf->img,&snap);
+    size_t fixed=rep->fixed.count, before=udf->img->pending_count;
+    for(size_t i=0;i<todo_count;i++)
+        if(rep->pairs[todos[i].pair].severity==SEV_COMPAT) try_plan(udf,rep,&todos[i]);
     /* Growing the metadata moves the end of the image, so this comes last. */
-    if(!opt->skip_compat) rep->anchors_repaired=udf_repair_end_anchors(udf);
+    rep->anchors_missing=udf_repair_end_anchors(udf);
+    if(!opt->optional && udf->img->pending_count!=before){
+        image_restore(udf->img,&snap);
+        udf_refresh(udf);
+        names_cut(&rep->fixed,fixed);
+    } else free(snap.pending);
+    for(size_t i=0;i<todo_count;i++) todo_free(&todos[i]);
+    free(todos);
 
     /* After planning, so that damage a repair takes care of does not count. */
     check_image(udf,&streams_dir,opt->no_data_check?READ_NONE:opt->full_check?READ_ALL:READ_SAMPLES,rep);
@@ -771,78 +769,37 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
 /* Human-readable output                                               */
 /* ------------------------------------------------------------------ */
 
-static char *base_name(const char *path){
-    const char *b=strrchr(path,'\\'); if(!b) b=strrchr(path,'/');
-    return (char*)(b?b+1:path);
+static const char *base_name(const char *path){
+    const char *b=path;
+    for(const char *p=path;*p;p++) if(*p=='/'||*p=='\\') b=p+1;
+    return b;
 }
 
-static const char *repair_label(Report *rep,const PairStatus *p){
-    const char *l=report_repair_kind_get(rep,p->stem);
-    return l?l:"File table repair";
-}
-
-/* Worst severity among everything that was found; -1 if the image is clean. */
-static int worst_severity(Report *rep){
-    int worst=-1;
-    for(size_t i=0;i<rep->findings_count;i++) if(rep->findings[i].severity>worst) worst=rep->findings[i].severity;
-    for(size_t i=0;i<rep->pairs_count;i++){
-        PairStatus *p=&rep->pairs[i];
-        if((report_pair_is_issue(p)||report_pair_is_blocking(p)) && p->severity>worst) worst=p->severity;
+/* One row in folder mode: the worst problem, and how many others there are. */
+static Label print_row(const char *name,int width,const Items *l,int unchanged){
+    ui_clear();
+    Label label=l->count?l->items[0].label:L_OK;
+    ui_label(label);
+    if(!l->count){ printf("%s\n",name); return label; }
+    ui_name(name,width);
+    printf("  %s",l->items[0].text);
+    int more=0,optional=0;
+    if(label==L_REPAIR||label==L_OPTIONAL||label==L_FIXED) for(size_t i=1;i<l->count;i++){
+        const Item *it=&l->items[i];
+        if(it->label==L_NOTE) continue;
+        if(it->is_optional && !l->items[0].is_optional) optional+=it->count; else more+=it->count;
     }
-    if((rep->metadata_repaired||rep->metadata_fragmented||rep->anchors_repaired) && worst<SEV_COMPAT) worst=SEV_COMPAT;
-    return worst;
+    if(more && optional) printf(" (+%d more, +%d optional)",more,optional);
+    else if(more||optional) printf(" (+%d %s)",more+optional,more?"more":"optional");
+    printf("%s\n",unchanged?", not changed":"");
+    return label;
 }
 
-static void print_repairs(Report *rep,Options *opt,int severity,const char *title){
-    int n=0;
-    for(size_t i=0;i<rep->pairs_count;i++) if(report_pair_is_issue(&rep->pairs[i]) && rep->pairs[i].severity==severity) n++;
-    if(!n) return;
-    printf("%s: %d clip pair(s).\n",title,n);
-    if(opt->chatty){
-        for(size_t i=0;i<rep->pairs_count;i++){
-            PairStatus *p=&rep->pairs[i];
-            if(report_pair_is_issue(p) && p->severity==severity) printf("  %s / %s   %s\n",p->stem,p->dstem,repair_label(rep,p));
-        }
-        return;
-    }
-    char counts[1024]; report_format_repair_counts(rep,severity,"\n  ",counts,sizeof(counts));
-    printf("  %s\n",counts);
-}
-
-static void print_single(const char *path,Image *img,Report *rep,Options *opt){
-    if(opt->chatty) printf("\n");
-    printf("%s (",base_name(path));
-    char sz[64]; fmt_size(img->orig_size,sz,sizeof(sz)); printf("%s)\n",sz);
-    printf("%zu clips, %zu playlists, %zu 3D clip pairs.\n\n",rep->clips_scanned,rep->playlists_scanned,rep->pairs_count);
-
-    for(size_t i=0;i<rep->findings_count;i++)
-        printf("%s: %s.\n",rep->findings[i].severity==SEV_LOST?"Unrecoverable":rep->findings[i].severity==SEV_BROKEN?"Broken":"Compatibility",rep->findings[i].text);
-    for(size_t i=0;i<rep->findings_count;i++)
-        if(rep->findings[i].severity==SEV_LOST){ printf("This image cannot be repaired; the disc has to be ripped again.\n"); break; }
-    if(rep->metadata_repaired)
-        printf("Metadata partition repair planned.\n");
-    if(rep->anchors_repaired)
-        printf("Volume anchor repair: %d anchor(s) at the end of the image are missing; some players need them.\n",rep->anchors_repaired);
-    if(rep->metadata_fragmented)
-        printf("Warning: fragmented metadata may be unsupported by some readers; automatic repair is unavailable.\n");
-    print_repairs(rep,opt,SEV_BROKEN,"Broken, can be repaired");
-    print_repairs(rep,opt,SEV_COMPAT,"Intact, but laid out in a way some players dislike");
-    int blocking=report_blocking_count(rep);
-    if(blocking && !opt->chatty) printf("Needs manual repair: %d clip pair(s). Use -chatty for details.\n",blocking);
-    else if(blocking){
-        printf("Pairs needing manual repair\n");
-        for(size_t i=0;i<rep->pairs_count;i++){
-            PairStatus *p=&rep->pairs[i];
-            if(report_pair_is_blocking(p)) printf("  %s / %s   %s\n",p->stem,p->dstem[0]?p->dstem:"-----",p->status);
-        }
-    }
-    if(worst_severity(rep)<0) printf("No problems found.\n");
-    if(rep->plain_streams && !opt->realtime_streams)
-        printf("Note: %zu stream file(s) lack the RealtimeFile type that Blu-ray discs use; -realtime-streams sets it.\n",rep->plain_streams);
-
-    if(img->pending_count==0) printf("\nNo changes were made.\n");
-    else if(!opt->apply && !rep->problems) printf("\nRun again with -apply to write the repairs.\n");
-    else printf("\n");
+static void print_header(const char *path,Image *img,Report *rep,int healthy){
+    char sz[64]; fmt_size(img->orig_size,sz,sizeof(sz));
+    ui_clear();
+    if(healthy) ui_label(L_OK);
+    printf("%s   %s, %zu 3D clip%s\n%s",base_name(path),sz,rep->pairs_count,plural(rep->pairs_count),healthy?"":"\n");
 }
 
 static size_t set_realtime_stream_types(Udf *u, size_t *file_count, int patch) {
@@ -896,7 +853,7 @@ static int write_and_verify(const char *path,Options *opt,Image *img,FileMap *ex
     int ok=filemap_equal(expected,found,msg,msgsize);
     filemap_free(found);
     if(ok){
-        Options dry=*opt; dry.apply=0; dry.chatty=0;
+        Options dry=*opt; dry.apply=0;
         Report *rep=analyse_iso(udf2,&dry);
         size_t files=0;
         if(rep->problems || img2->pending_count || (opt->realtime_streams && set_realtime_stream_types(udf2,&files,0))){
@@ -909,105 +866,104 @@ static int write_and_verify(const char *path,Options *opt,Image *img,FileMap *ex
 }
 
 int run_single(const char *path, Options *opt) {
+    ui_live("Checking %s…",base_name(path));
     Image *img=image_open(path);
     Udf *udf=udf_create(img);
     Report *rep=analyse_iso(udf,opt);
-    if(opt->realtime_streams) {
-        size_t files=0, changed=set_realtime_stream_types(udf,&files,1);
-        printf("\nRealtimeFile UDF type: %zu of %zu stream file(s) %s.\n",changed,files,changed?"will be updated":"already set");
-    }
+    size_t files=0, types=set_realtime_stream_types(udf,&files,opt->realtime_streams);
+    size_t plain=opt->realtime_streams?0:types;
+    if(plain) types=0;
     FileMap *map=NULL;
     char msg[1024]="";
+    int refused=0, failed=0, done=0;
     if(img->pending_count && !rep->problems){
         map=verify_staged(path,udf,opt,rep,msg,sizeof(msg));
-        if(!map) rep->problems++;
+        refused=!map;
     }
-    print_single(path,img,rep,opt);
-    if(msg[0]) printf("%s\n",msg);
+    int blocked=refused||rep->problems;
+    if(opt->apply && map){
+        ui_live("Repairing %s…",base_name(path));
+        done=write_and_verify(path,opt,img,map,msg,sizeof(msg));
+        failed=!done;
+    }
 
-    int rc=rep->problems?1:0;
-    if(opt->apply && rep->problems)
-        printf("Repair blocked by unresolved errors; no changes were written.\n");
-    else if(opt->apply && img->pending_count){
-        printf("The planned changes were checked against the original image.\n");
-        if(write_and_verify(path,opt,img,map,msg,sizeof(msg)))
-            printf("Repairs written and verified.\n");
-        else {
-            printf("Verification after writing failed: %s.\nUse -undo to restore the image.\n",msg);
-            rc=1;
-        }
+    Items l=items_build(rep,opt,done);
+    int repair=0, optional=0, problems=0;
+    for(size_t i=0;i<l.count;i++){
+        if(l.items[i].label==L_REPAIR) repair=1;
+        if(l.items[i].label==L_OPTIONAL) optional=1;
+        if(l.items[i].label!=L_NOTE) problems=1;
     }
+    if(refused) items_add(&l,L_ERROR,1,"The planned changes failed the safety check: %s",msg);
+    if(failed) items_add(&l,L_FAILED,1,"Verification after writing failed: %s",msg);
+    if(types) items_add(&l,done?L_FIXED:L_OPTIONAL,1,done?"%zu stream file%s set to the RealtimeFile type":"%zu stream file%s without the RealtimeFile type",types,plural(types));
+    else if(opt->realtime_streams) items_add(&l,L_NOTE,1,"All stream files already have the RealtimeFile type");
+    else if(plain) items_add(&l,L_NOTE,1,"%zu stream file%s without the RealtimeFile type (-realtime-streams sets it)",plain,plural(plain));
+
+    print_header(path,img,rep,!problems && !refused && !failed && !types);
+    print_items(&l);
+    if(opt->chatty) print_clip_table(rep,done,opt->optional);
+
+    if(failed) printf("\nUse -undo to restore the image.\n");
+    else if(done) printf("\nRepairs written and verified. Undo file: %s.udffix-undo\n",base_name(path));
+    else if(blocked) printf("\nThis ISO cannot be repaired.%s\n",opt->apply?" No changes were made.":"");
+    else if(opt->apply && optional) printf("\nNo changes were made. Add -optional to include optional changes.\n");
+    else if(opt->apply && problems) printf("\nNo changes were made.\n");
+    else if(img->pending_count && opt->optional) printf("\nAdd -apply to write the changes.\n");
+    else if(img->pending_count) printf("\nAdd -apply to %s%s.\n",repair?"repair":"write the changes",optional?", or -apply -optional to include optional changes":"");
+    else if(optional) printf("\nAdd -apply -optional to make the optional changes.\n");
+
+    items_free(&l);
     filemap_free(map);
     report_free(rep); udf_destroy(udf); image_close(img);
-    return rc;
+    return blocked||failed?1:0;
 }
 
 /* ------------------------------------------------------------------ */
 /* Folder / batch mode                                                 */
 /* ------------------------------------------------------------------ */
 
-typedef struct { int issues, failed; char status[1024]; } FolderResult;
-
-static void add_text(char *buf,size_t size,const char *text){
-    size_t used=strlen(buf);
-    snprintf(buf+used,size-used,"%s%s",used?"; ":"",text);
-}
-
 /* Scans one image and, if asked to and possible, repairs it. */
-static void process_image(const char *path,Options *opt,FolderResult *r){
-    Options quiet=*opt; quiet.chatty=0;
+static void process_image(const char *path,Options *opt,Items *l){
     Image *img=image_open(path);
     Udf *udf=udf_create(img);
-    Report *rep=analyse_iso(udf,&quiet);
-    char what[768]="", counts[512], msg[1024]="";
+    Report *rep=analyse_iso(udf,opt);
+    char msg[1024]="";
     FileMap *map=NULL;
     if(img->pending_count && !rep->problems){
         map=verify_staged(path,udf,opt,rep,msg,sizeof(msg));
-        if(!map) rep->problems++;
+        if(!map) items_add(l,L_ERROR,1,"The planned changes failed the safety check: %s",msg);
+        else if(opt->apply && !write_and_verify(path,opt,img,map,msg,sizeof(msg)))
+            items_add(l,L_FAILED,1,"Verification after writing failed; use -undo: %s",msg);
     }
-    int blocking=report_blocking_count(rep);
-    r->issues=report_issue_count(rep)+blocking+(int)rep->findings_count+!!rep->metadata_repaired+!!rep->metadata_fragmented+!!rep->anchors_repaired;
-    for(size_t i=0;i<rep->findings_count;i++) add_text(what,sizeof(what),rep->findings[i].text);
-    for(int s=SEV_LOST;s>=SEV_COMPAT;s--){
-        report_format_repair_counts(rep,s,"; ",counts,sizeof(counts));
-        if(!counts[0]) continue;
-        if(s==SEV_COMPAT) add_text(what,sizeof(what),"Layout only:");
-        size_t used=strlen(what);
-        if(s==SEV_COMPAT) snprintf(what+used,sizeof(what)-used," %s",counts);
-        else add_text(what,sizeof(what),counts);
-    }
-    if(rep->metadata_repaired) add_text(what,sizeof(what),"Metadata partition repair");
-    if(rep->anchors_repaired) add_text(what,sizeof(what),"Volume anchor repair");
-    if(rep->metadata_fragmented) add_text(what,sizeof(what),"Fragmented metadata needs review");
-    if(blocking){ snprintf(counts,sizeof(counts),"%d clip pair(s) need manual repair",blocking); add_text(what,sizeof(what),counts); }
-    if(msg[0]) add_text(what,sizeof(what),msg);
-
-    int worst=worst_severity(rep);
-    const char *verdict;
-    if(worst<0 && !rep->problems){ verdict="Clean"; r->issues=0; }
-    else if(worst==SEV_LOST) verdict="Unrecoverable";
-    else if(!map) verdict=worst==SEV_COMPAT && !rep->problems?"Compatibility only, no repair available":"Not fixable";
-    else if(!opt->apply) verdict=worst==SEV_COMPAT?"Compatibility only, fixable":"Fixable";
-    else if(write_and_verify(path,&quiet,img,map,msg,sizeof(msg))) verdict="Fixed";
-    else { verdict="Failed, use -undo"; add_text(what,sizeof(what),msg); r->failed=1; }
-    if(opt->apply && (worst==SEV_LOST || rep->problems)) r->failed=1;
-    snprintf(r->status,sizeof(r->status),"%s%s%s",verdict,what[0]?": ":"",what);
+    if(!l->count) *l=items_build(rep,opt,opt->apply && map);
     filemap_free(map);
     report_free(rep); udf_destroy(udf); image_close(img);
 }
 
-static int try_process_image(const char *path,Options *opt,FolderResult *r,char *msg,size_t msgsize){
+static void try_process_image(const char *path,Options *opt,Items *l){
     ErrCtx *saved=g_err, local;
     volatile int ok=0;
     g_err=&local;
-    if(!setjmp(local.jb)){ process_image(path,opt,r); ok=1; }
+    if(!setjmp(local.jb)){ process_image(path,opt,l); ok=1; }
     g_err=saved;
-    if(!ok) snprintf(msg,msgsize,"%s",local.msg);
+    if(!ok){
+        items_free(l);
+        size_t n=strlen(local.msg);
+        if(n && local.msg[n-1]=='.') local.msg[n-1]=0;
+        items_add(l,strncmp(local.msg,NOT_3D,strlen(NOT_3D))?L_ERROR:L_SKIPPED,1,"%s",local.msg);
+    }
     image_close_all(); /* an error leaves images open */
-    return ok;
 }
 
-static int iso_name_cmp(const void *a,const void *b){ return strcmp(*(const char**)a,*(const char**)b); }
+static int iso_name_cmp(const void *a,const void *b){ return strcasecmp(*(const char**)a,*(const char**)b); }
+
+static void print_total(int *first,int n,const char *fmt,const char *many){
+    if(!n) return;
+    printf("%s%d ",*first?"":", ",n);
+    printf(fmt,n==1?"":many);
+    *first=0;
+}
 
 int run_folder(const char *folder, Options *opt) {
     DIR *d=opendir(folder);
@@ -1029,30 +985,55 @@ int run_folder(const char *folder, Options *opt) {
     }
     qsort(names.items,names.count,sizeof(char*),iso_name_cmp);
 
-    if(opt->apply) printf("Fixing ISOs in %s\n\n",folder);
+    printf("3D Blu-ray ISO Repair v%s: %s %zu ISO%s in %s\n\n",BR3D_VERSION,opt->apply?"Repairing":"Scanning",names.count,plural(names.count),folder);
 
-    int width=(int)strlen("ISO");
-    for(size_t i=0;i<names.count;i++){ int l=(int)strlen(names.items[i]); if(l>width) width=l; }
-    printf("%-*s  %6s  %s\n",width,"ISO","Issues","Status");
-    char dashes[256]; int dn=width; if(dn>255) dn=255;
-    memset(dashes,'-',(size_t)dn); dashes[dn]=0;
-    printf("%s  %6s  %s\n",dashes,"------","----------------------------");
-
-    int failed=0;
+    char **titles=xm(names.count*sizeof(char*));
     for(size_t i=0;i<names.count;i++){
-        const char *name=names.items[i];
-        char path[4096]; snprintf(path,sizeof(path),"%s/%s",folder,name);
-        FolderResult r; memset(&r,0,sizeof(r));
-        char msg[1024];
-        if(try_process_image(path,opt,&r,msg,sizeof(msg))){
-            failed+=r.failed;
-            if(r.issues || opt->show_all) printf("%-*s  %6d  %s\n",width,name,r.issues,r.status);
-        } else {
-            failed++;
-            printf("%-*s  %6s  Error: %s\n",width,name,"--",msg);
+        titles[i]=xm(strlen(names.items[i])+1);
+        strcpy(titles[i],names.items[i]);
+        titles[i][strlen(titles[i])-4]=0; /* without .iso */
+    }
+    int width=ui_name_width(titles,names.count);
+
+    int n[L_COUNT]={0}, rows=0;
+    for(size_t i=0;i<names.count;i++){
+        char path[4096]; snprintf(path,sizeof(path),"%s/%s",folder,names.items[i]);
+        ui_live("[%zu/%zu] %s",i+1,names.count,titles[i]);
+        Items l; memset(&l,0,sizeof(l));
+        try_process_image(path,opt,&l);
+        Label label=l.count?l.items[0].label:L_OK;
+        if(label!=L_OK || opt->show_all){
+            print_row(titles[i],width,&l,opt->apply && (label==L_RERIP||label==L_OPTIONAL));
+            rows++;
         }
+        n[label]++;
+        items_free(&l);
+        free(titles[i]);
         fflush(stdout);
     }
+    free(titles);
+    ui_clear();
+
+    int first=1;
+    printf("%s%zu ISO%s scanned: ",rows?"\n":"",names.count,plural(names.count));
+    print_total(&first,n[L_OK],"OK%s","");
+    print_total(&first,n[L_FIXED],"fixed%s","");
+    print_total(&first,n[L_REPAIR],"to repair%s","");
+    print_total(&first,n[L_OPTIONAL],"optional%s","");
+    print_total(&first,n[L_NOTE],"with notes%s","");
+    print_total(&first,n[L_RERIP],"to re-rip%s","");
+    print_total(&first,n[L_FAILED],"failed%s","");
+    print_total(&first,n[L_ERROR],"error%s","s");
+    print_total(&first,n[L_SKIPPED],"not 3D Blu-ray%s","");
+    printf("\n");
+    if(opt->apply){
+        if(n[L_FIXED]) printf("Undo files are next to the ISOs.\n");
+        if(n[L_OPTIONAL]) printf("Add -optional to include optional changes.\n");
+    }
+    else if(opt->optional && (n[L_REPAIR]||n[L_OPTIONAL])) printf("Add -apply to write the changes.\n");
+    else if(n[L_REPAIR]) printf("Add -apply to repair%s.\n",n[L_OPTIONAL]?", or -apply -optional to include optional changes":"");
+    else if(n[L_OPTIONAL]) printf("Add -apply -optional to make the optional changes.\n");
+    int failed=n[L_ERROR]+n[L_FAILED]+(opt->apply?n[L_RERIP]:0);
 
     for(size_t i=0;i<names.count;i++) free(names.items[i]);
     free(names.items);

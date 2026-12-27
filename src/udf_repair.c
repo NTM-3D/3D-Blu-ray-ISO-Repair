@@ -1,5 +1,4 @@
 #include "udf.h"
-#include "report.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -14,7 +13,7 @@ static int descriptor_valid(const unsigned char *data, int id) {
     return u16(copy,8) == u16(data,8);
 }
 
-int udf_repair_overlapping_metadata(Udf *u, Report *rep) {
+int udf_repair_overlapping_metadata(Udf *u) {
     if (u->maps_count <= 1 || u->maps[1].kind != 1) return 0;
     PartMap *m = &u->maps[1];
     if (m->mirror == UINT32_MAX || !m->has_mirror_ext ||
@@ -116,11 +115,11 @@ int udf_repair_overlapping_metadata(Udf *u, Report *rep) {
     seal(integrity, u16(integrity,10));
     image_put(u->img, integrity_sec, integrity);
     free(integrity);
-    udf_grow_iso(u, 1, rep);
+    udf_grow_iso(u, 1);
     return 1;
 }
 
-void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
+void udf_grow_iso(Udf *u, uint64_t needed_blocks) {
     if (u->maps_count <= 1 || u->maps[1].kind != 1)
         udf_error("Cannot grow: expected a metadata partition at map 1.");
     PartMap *m = &u->maps[1];
@@ -251,10 +250,10 @@ void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
     u->pd_length[part] = new_p_len;
 
     Extent extent = {pref, (uint32_t)primary, blocks * BS};
-    udf_rewrite_file(u, meta_node, &extent, 1, extent.len, meta_node->alloc, 0, rep);
+    udf_rewrite_file(u, meta_node, &extent, 1, extent.len, meta_node->alloc, 0);
     if (mirror_node) {
         extent.lbn = (uint32_t)mirror;
-        udf_rewrite_file(u, mirror_node, &extent, 1, extent.len, mirror_node->alloc, 0, rep);
+        udf_rewrite_file(u, mirror_node, &extent, 1, extent.len, mirror_node->alloc, 0);
     }
     node_free(meta_node); node_free(mirror_node);
     free(m->ext.lbn); free(m->ext.nb);
@@ -282,8 +281,6 @@ void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
         image_put(u->img, loc, anchor);
     }
     free(anchor);
-    report_say(rep, "  * [ISO Grow] Relocated metadata into contiguous extents and added %llu blocks.",
-               (unsigned long long)add);
 }
 
 /* UDF wants two of three anchors: at sector 256, at the last sector, and 256
@@ -356,7 +353,7 @@ static int block_empty(Udf *u, int ref, uint32_t lbn, int mirror) {
     return i == BS;
 }
 
-uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Report *rep) {
+uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count) {
     PartMap *m = &u->maps[ref];
     if (!(m->kind==1 && m->bitmap==0xFFFFFFFF)) udf_error("Unsupported allocation partition %d.", ref);
     uint32_t *got = xmalloc2((count?count:1)*sizeof(uint32_t));
@@ -379,7 +376,7 @@ uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Rep
         if (gotn < count) {
             if (try_pass) break;
             try_pass=1;
-            udf_grow_iso(u, count-gotn, rep);
+            udf_grow_iso(u, count-gotn);
         }
     }
     if (gotn < count) udf_error("Metadata partition has only %zu free blocks, %zu needed.", gotn, count);
@@ -387,7 +384,7 @@ uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Rep
     return got;
 }
 
-int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t length, int alloc, int counts_aed, Report *rep) {
+int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t length, int alloc, int counts_aed) {
     int s = (alloc==0)?8:16;
     if (alloc==0) {
         PartMap *m = &u->maps[n->ref];
@@ -428,7 +425,7 @@ int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t l
     if (n_aed > blocks_count) {
         size_t need = n_aed - blocks_count;
         size_t gotn=0;
-        uint32_t *got = udf_alloc_blocks(u, aed_ref, need, &gotn, rep);
+        uint32_t *got = udf_alloc_blocks(u, aed_ref, need, &gotn);
         for (size_t i=0;i<gotn;i++) blocks[blocks_count++] = got[i];
         free(got);
     }

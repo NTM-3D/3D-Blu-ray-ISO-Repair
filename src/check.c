@@ -2,7 +2,7 @@
 #include "stream.h"
 #include <stdlib.h>
 #include <string.h>
-#include <io.h>
+#include "output.h"
 
 #define PROBES 128
 #define CONTENT_PROBES 16
@@ -29,16 +29,16 @@ static int probe_cmp(const void *a, const void *b) {
 }
 
 static const char *const damage_text[]={NULL,
-    "of the stream data is still encrypted",
-    "of the stream data is missing (filled with zeros)",
-    "of the stream data is not a valid transport stream"};
+    "of the video data is still encrypted",
+    "of the video data is missing",
+    "of the video data is damaged"};
 
 static void read_all(Image *img, Stream *st, size_t count, uint64_t total, Report *rep) {
     enum { BATCH = 256 };
     unsigned char *b = malloc(BATCH*UNIT_BYTES);
     if (!b) udf_error("Out of memory.");
     uint64_t bad[UNIT_BAD+1]={0}, done=0;
-    int show=_isatty(_fileno(stderr)), last=-1;
+    int last=-1;
     for (size_t f=0;f<count;f++) {
         for (uint64_t at=0;at<st[f].units;at+=BATCH) {
             uint64_t n=st[f].units-at<BATCH ? st[f].units-at : BATCH;
@@ -49,14 +49,13 @@ static void read_all(Image *img, Stream *st, size_t count, uint64_t total, Repor
                 if (s!=UNIT_CLEAR) st[f].hits=1;
             }
             done+=n;
-            if (show && (int)(done*100/total)!=last) fprintf(stderr,"\rReading all stream data: %d%% ",last=(int)(done*100/total));
+            if ((int)(done*100/total)!=last) ui_percent(last=(int)(done*100/total));
         }
     }
-    if (show) fprintf(stderr,"\r%40s\r","");
     for (int k=UNIT_ENCRYPTED;k<=UNIT_BAD;k++) {
-        double size=(double)bad[k]*UNIT_BYTES;
-        if (bad[k]) report_finding(rep,SEV_LOST,"%.2f %s (%.3g%%) %s",size>=1<<30?size/(1<<30):size>=1<<20?size/(1<<20):size/1024,
-                                   size>=1<<30?"GiB":size>=1<<20?"MiB":"KiB",100.0*(double)bad[k]/(double)total,damage_text[k]);
+        if (!bad[k]) continue;
+        char size[64]; fmt_size(bad[k]*UNIT_BYTES,size,sizeof(size));
+        report_finding(rep,SEV_LOST,"%s (%.3g%%) %s",size,100.0*(double)bad[k]/(double)total,damage_text[k]);
     }
     free(b);
 }
@@ -97,7 +96,6 @@ static void check_streams(Udf *u, DirList *dir, int all, Report *rep) {
         if (dir->items[i].isdir || !dot || strcasecmp(dot,".M2TS")) continue;
         Node *n = udf_load(u, dir->items[i].ref, dir->items[i].lbn, dir->items[i].name);
         RunList r;
-        if (n->ftype != UDF_FT_REALTIME) rep->plain_streams++;
         if (n->info >= UNIT_BYTES && runs_of(u,n,&r)) {
             st = grow(st,count,&cap,sizeof(Stream));
             Stream *s=&st[count++];
@@ -111,7 +109,7 @@ static void check_streams(Udf *u, DirList *dir, int all, Report *rep) {
     if (total && all) read_all(u->img,st,count,total,rep);
     else sample(u->img,st,count,total,rep);
     for (size_t i=0;i<count;i++) {
-        if (st[i].hits) report_say(rep,"   Damaged stream file: %s",st[i].name);
+        if (st[i].hits) names_add(&rep->damaged,st[i].name);
         runs_free(&st[i].runs);
     }
     free(st);
@@ -121,8 +119,11 @@ void check_image(Udf *u, DirList *streams, ReadLevel level, Report *rep) {
     uint64_t n = u->img->size/BS;
     for (int i=0;i<16;i++)
         if (u->pd_valid[i] && (uint64_t)u->pd_start[i]+u->pd_length[i] > n)
-            report_finding(rep,SEV_LOST,"The image is cut off: %llu sectors are missing at the end",
-                           (unsigned long long)((uint64_t)u->pd_start[i]+u->pd_length[i]-n));
+        {
+            char size[64]; fmt_size(((uint64_t)u->pd_start[i]+u->pd_length[i]-n)*BS,size,sizeof(size));
+            report_finding(rep,SEV_LOST,"Image cut short: %s missing at the end",size);
+            break;
+        }
     int anchors = 0;
     uint64_t at[3] = {256, n>=257?n-257:0, n?n-1:0};
     for (int i=0;i<3;i++) {
@@ -130,8 +131,8 @@ void check_image(Udf *u, DirList *streams, ReadLevel level, Report *rep) {
         if (tag_id(b)==2 && u32(b,12)==at[i]) anchors++;
         free(b);
     }
-    if (anchors < 2)
-        report_finding(rep,SEV_COMPAT,"Only one volume anchor is left; some players need the one at the end of the image");
+    if (anchors < 2 && !rep->anchors_missing)
+        report_finding(rep,SEV_COMPAT,"End anchors missing; they cannot be restored automatically");
     if (level!=READ_NONE) check_streams(u,streams,level==READ_ALL,rep);
 }
 
@@ -283,7 +284,7 @@ void check_staged(const char *path, Udf *staged, const FileMap *after, int full,
         if (rec_equal(o,n)) continue;
         const char *base=strrchr(o->path,'/')+1;
         int expected=0;
-        for (size_t k=0;k<rep->fixed_count;k++) if (!strcasecmp(rep->fixed[k],base)) expected=1;
+        for (size_t k=0;k<rep->fixed.count;k++) if (!strcasecmp(rep->fixed.items[k],base)) expected=1;
         if (!expected) udf_error("Verification failed: %s is not part of the repair but would change.",o->path);
         check_content(before,ub,o,staged,n,full);
     }

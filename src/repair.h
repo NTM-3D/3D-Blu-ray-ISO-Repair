@@ -9,7 +9,7 @@ typedef struct {
     int chatty;
     int show_all;
     int no_data_check;
-    int skip_compat;
+    int optional; /* also make changes that are not needed to repair data */
     int full_check;
     int realtime_streams;
     char order[4]; /* "DB" or "BD" or "" */

@@ -10,7 +10,7 @@ It repairs these defects:
 - `.m2ts` view files that point at standalone data instead of the interleaved SSIF data
 - Missing volume anchors at the end of the image
 
-The last three leave the data intact and only bother some players. They are listed separately, and `-skip-compat` leaves them alone.
+The last three leave the data intact and only bother some players. They are listed as `OPTIONAL` and left alone unless `-optional` is given.
 
 It also reports what cannot be repaired: images that are cut off, filled with zeros or still encrypted, truncated 2D clips and missing SSIF files. Stream data is checked by sampling, so small gaps can go unnoticed; `-full-check` reads all of it.
 
@@ -46,7 +46,7 @@ or manually:
 ```
 windres src/version.rc -O coff -o src/version_rc.o
 gcc -O2 -std=c11 -Wall -Wextra -o 3d_bluray_iso_repair.exe \
-    src/udf.c src/udf_repair.c src/clpi.c src/repair.c src/report.c src/stream.c src/check.c src/main.c src/version_rc.o
+    src/udf.c src/udf_repair.c src/clpi.c src/repair.c src/report.c src/stream.c src/check.c src/output.c src/main.c src/version_rc.o
 ```
 
 On Windows the executable carries a `VERSIONINFO` resource from `src/version.rc`. `build.bat` needs `gcc` and `windres` on `PATH`, or the `CC` and `RC` environment variables pointing to them.
@@ -68,40 +68,55 @@ Run with no arguments, `-h` or `-help` to print the built-in help.
 | Option | Description |
 | --- | --- |
 | `-apply` | Write the repairs (default: dry run) |
+| `-optional` | Also make optional changes, for images whose data is intact |
 | `-undo` | Restore the original sectors of a single ISO |
 | `-order DB\|BD` | Force the interleaving chunk order instead of auto-detecting it |
-| `-chatty` | Show detailed technical output (single ISO mode) |
+| `-chatty` | List every clip that has a problem (single ISO mode) |
 | `-no-data-check` | Skip all checks that read stream data |
 | `-full-check` | Read all stream data instead of samples; takes as long as copying the image |
-| `-skip-compat` | Leave images alone whose data is intact and that differ only in layout |
 | `-realtime-streams` | Set `.m2ts` and `.ssif` UDF file types to `RealtimeFile` (249); single ISO mode only |
 | `-show-all` | In folder mode, also list ISOs that have no issues |
 | `-h`, `-help` | Print help |
 
 ### Single ISO
 
-The default run reports the image size, the number of clips, playlists and 3D clip pairs, and a summary of what can be repaired:
+The default run shows what is wrong, worst first:
 
 ```
-test.iso (42.86 GiB)
-72 clips, 62 playlists, 10 3D clip pairs.
+Mortal Engines.iso   46.82 GiB, 13 3D clips
 
-Broken, can be repaired: 1 clip pair(s).
-  Stream file table repair: 1
-Intact, but laid out in a way some players dislike: 9 clip pair(s).
-  Stream file table repair: 9
+REPAIR    Main movie cut short: 1.99 GiB of 33.62 GiB readable (00339)
+OPTIONAL  12 clips stored separately from the SSIF
 
-Run again with -apply to write the repairs.
+Add -apply to repair, or -apply -optional to include optional changes.
 ```
 
-`-chatty` adds the per-pair analysis, including the detected interleaving order and each file's expected and actual allocation.
+A line starts with one of these words:
 
-Before anything is written, the planned changes are checked against the original image: no other file may change, repaired files must keep the data they had, and no readable stream data may be overwritten. With `-apply`, files that will be replaced by another copy are compared in full first. Then the changes are written and the image is read again to confirm them:
+| Word | Meaning |
+| --- | --- |
+| `OK` | Nothing is wrong |
+| `REPAIR` | Players read wrong data; `-apply` repairs it |
+| `OPTIONAL` | The data is intact, but some players may stumble; `-apply -optional` changes it |
+| `RE-RIP` | Data is missing from the image, so the disc has to be ripped again |
+| `ERROR` | The image cannot be read or repaired; the reason follows |
+| `NOTE` | Worth knowing, but not changed by `-apply` |
+| `FIXED`, `FAILED` | The result of `-apply` |
+| `SKIPPED` | Not a 3D Blu-ray |
+
+A clip that needs a repair is repaired completely, including its layout. `-optional` only decides about clips and images whose data is intact.
+
+`-chatty` adds a table with one line for each clip that has a problem:
 
 ```
-The planned changes were checked against the original image.
-Repairs written and verified.
+CLIP         STATUS    PROBLEM           CHANGE
+00173/00344  OPTIONAL  Separate copy     Base 1 -> 14 extents, Dependent 1 -> 14 extents
+00339/00340  REPAIR    Cut short         Base 1.99 GiB -> 33.62 GiB, Dependent 544.50 MiB -> 8.93 GiB
 ```
+
+Colours are only used on a console, and not if the environment variable `NO_COLOR` is set.
+
+Before anything is written, the planned changes are checked against the original image: no other file may change, repaired files must keep the data they had, and no readable stream data may be overwritten. With `-apply`, files that will be replaced by another copy are compared in full first. Then the changes are written and the image is read again to confirm them.
 
 `-realtime-streams` sets the UDF file type of `.m2ts` and `.ssif` entries to `RealtimeFile` (249) and updates their descriptor checksums. It does not change media data and works with one ISO at a time. A note is shown for images that lack this type.
 
@@ -117,7 +132,7 @@ test.iso.udffix-undo
 
 ```
 3d_bluray_iso_repair.exe test.iso -undo
-Restored 99 sector(s). Image is back to its previous state.
+99 sectors restored. The image is back to its previous state.
 ```
 
 The journal only works on the image it was made for. `-undo` refuses if the image was replaced or changed since. Journals from version 0.2 and earlier still work, but cannot be matched to their image.
@@ -127,17 +142,21 @@ If a `.udffix-undo.done` file already exists, archive it before running `-undo`;
 
 ### Folder mode
 
-A folder path processes every `.iso` file directly inside it and prints one row per ISO with issues:
+A folder path processes every `.iso` file directly inside it and prints one row for each ISO that is not `OK`, with its worst problem and the number of others:
 
 ```
-ISO           Issues  Status
-------------  ------  ----------------------------
-a_broken.iso      10  Fixable: Stream file table repair: 1; Layout only: Stream file table repair: 9
-b_layout.iso       1  Compatibility only, fixable: Layout only: SSIF extent alignment repair: 1
-c_damaged.iso      1  Unrecoverable: About 64% of the stream data is missing (filled with zeros)
+3D Blu-ray ISO Repair v0.3: Scanning 306 ISOs in D:\3D
+
+REPAIR    Cars 2                                    2 clips partly encrypted
+OPTIONAL  Minions                                   End anchors missing
+REPAIR    Mortal Engines                            Main movie cut short (+12 optional)
+RE-RIP    The Boxtrolls                             About 24% of the video data is missing
+
+306 ISOs scanned: 302 OK, 2 to repair, 1 optional, 1 to re-rip
+Add -apply to repair, or -apply -optional to include optional changes.
 ```
 
-Without `-apply`, the status is `Fixable`, `Compatibility only`, `Not fixable` or `Unrecoverable`. With `-apply`, fixable ISOs are repaired and verified; unfixable ISOs are left untouched and reported. Clean ISOs are skipped unless `-show-all` is given.
+With `-apply`, ISOs marked `REPAIR` are repaired and verified, and the others are left untouched. `-show-all` also lists the ISOs that are `OK`. The exit code is 1 if an image could not be read or repaired; images that are not 3D Blu-rays do not count.
 
 ### Interleaving order
 

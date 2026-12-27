@@ -42,7 +42,6 @@ typedef struct {
     uint64_t size;
 } ImageSnap;
 
-typedef struct Report Report;
 
 typedef struct { int ref; uint32_t lbn; uint64_t len; } Extent;
 
@@ -151,11 +150,11 @@ unsigned char *udf_read_blocks(Udf *u, int ref, uint32_t lbn, size_t count);
 int udf_sync_ok(Udf *u, int ref, uint32_t lbn);
 int udf_mirror_block_ok(const unsigned char *primary, const unsigned char *mirror);
 void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data);
-void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep);
+void udf_grow_iso(Udf *u, uint64_t needed_blocks);
 int udf_repair_end_anchors(Udf *u); /* returns the number of restored anchors */
-int udf_repair_overlapping_metadata(Udf *u, Report *rep);
-uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count, Report *rep);
-int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t length, int alloc, int counts_aed, Report *rep);
+int udf_repair_overlapping_metadata(Udf *u);
+uint32_t *udf_alloc_blocks(Udf *u, int ref, size_t count, size_t *out_count);
+int udf_rewrite_file(Udf *u, Node *n, Extent *exts, size_t ext_count, uint64_t length, int alloc, int counts_aed);
 int udf_set_file_type(Udf *u, Node *n, uint8_t file_type);
 /* extents helpers */
 Extent *extents_of(Udf *u, Node *n, size_t *out_count); /* NULL if not all recorded; caller frees */

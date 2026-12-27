@@ -10,7 +10,7 @@ It repairs these defects:
 - `.m2ts` view files that point at standalone data instead of the interleaved SSIF data
 - Missing volume anchors at the end of the image
 
-The last three leave the data intact and only bother some players. They are listed as `OPTIONAL` and left alone unless `-optional` is given.
+The last three leave the data intact and only bother some players. They are listed as `OPTIONAL` and left alone unless `-optional` is given. [The repairs explained](#the-repairs-explained) shows what each problem looks like and what it can cause.
 
 It also reports what cannot be repaired: images that are cut off, filled with zeros or still encrypted, truncated 2D clips and missing SSIF files. Stream data is checked by sampling, so small gaps can go unnoticed; `-full-check` reads all of it.
 
@@ -26,6 +26,128 @@ When the allocation tables disagree, the player reads the wrong data from the in
 The video data itself is usually intact; the problem is in the ISO's file system metadata. Once the `.m2ts` and SSIF allocations agree again, the image can play normally on players and virtual drives that previously failed.
 
 Analysis is read-only by default. Nothing is written to the ISO until `-apply` is given.
+
+## The repairs explained
+
+A 3D movie is stored as alternating blocks for the two eyes. Three files share those blocks:
+
+```
+SSIF (3D playback):     [right][left][right][left][right][left]
+Base .m2ts (2D):               [left]       [left]       [left]
+Dependent .m2ts:        [right]      [right]      [right]
+```
+
+The base `.m2ts` holds the view that 2D playback uses, and the dependent `.m2ts` adds the other eye. Which eye comes first differs between discs. The video is stored only once; the ISO's file table lists which pieces belong to which file. Most repairs correct that list and leave the video data alone.
+
+### Repairs made by `-apply`
+
+These are shown as `REPAIR`. Players read wrong or incomplete data until they are fixed.
+
+#### Cut short
+
+The file table lists only the first part of a `.m2ts` file. The rest of the movie is still in the ISO, because the SSIF lists all of it.
+
+```
+SSIF:    [right][left][right][left][right][left][right][left]
+Base:           [left]  <- the list ends here
+Repaired:       [left]       [left]       [left]       [left]
+```
+
+- **What you may notice:** the movie freezes, stops or jumps to the end after a few minutes, or does not start.
+- **What the repair does:** it rebuilds the list from the SSIF, so the whole file can be read again. The longer list can make the ISO grow by a few megabytes.
+
+#### Incomplete SSIF
+
+The opposite case: both `.m2ts` files are complete, but the SSIF is empty or cut short.
+
+- **What you may notice:** 2D works, but 3D stops early or does not start.
+- **What the repair does:** it rebuilds the list for the SSIF from the two `.m2ts` files.
+
+#### Partly encrypted
+
+Some blocks are still encrypted in one place, while the ISO holds the same blocks decrypted in another.
+
+```
+SSIF:    [right][left][ ???  ][ ??? ]
+.m2ts:   [right][left][right ][left ]
+```
+
+- **What you may notice:** the picture breaks up, freezes or skips at that point, often only in 3D or only in 2D.
+- **What the repair does:** it copies the decrypted blocks over the encrypted ones, so they are no longer encrypted. This is the only repair that writes video data. It does not break any encryption, so it cannot help if there is no decrypted copy.
+
+#### Partly damaged
+
+The SSIF and a `.m2ts` file use separate copies of the same blocks, and one copy is empty or unreadable.
+
+- **What you may notice:** the picture breaks up, freezes or skips at that point.
+- **What the repair does:** it makes both files use the good copy.
+
+#### File system metadata overlaps the end of the image
+
+An ISO holds two copies of its file table. Here the second copy runs into the last sector of the ISO, which is reserved for something else.
+
+- **What you may notice:** some players or virtual drives cannot open the ISO, or do not find all files.
+- **What the repair does:** it moves both copies to a free place at the end of the ISO, which grows by a few megabytes.
+
+### Changes made by `-apply -optional`
+
+These are shown as `OPTIONAL`. All video data is intact, and many players do not care. If an ISO plays well, it can be left as it is.
+
+#### Split at odd points
+
+The file table lists the SSIF in several pieces. Each piece should end between two blocks, but here some end in the middle of one.
+
+```
+Normal:  [right][left][right][left] | [right][left][right][left]
+Here:    [right][left][right][le | ft][right][left][right][left]
+```
+
+- **What you may notice:** a player that expects whole blocks can stutter, freeze or refuse to play in 3D. 2D playback does not use the SSIF.
+- **What the change does:** it moves the split points in the file table.
+
+#### Stored separately from the SSIF
+
+The ISO holds a second copy of the clip, instead of one that is shared by 2D and 3D playback as on a disc.
+
+```
+Normal:  SSIF and .m2ts -> the same blocks
+Here:    SSIF -> blocks,   .m2ts -> a copy of those blocks elsewhere
+```
+
+- **What you may notice:** usually nothing. A player that relies on the shared blocks can have trouble in 3D.
+- **What the change does:** it makes the `.m2ts` files use the blocks in the SSIF. The second copy stays in the ISO unused, so the ISO does not get smaller.
+
+#### End anchors missing
+
+An anchor tells a player where to find the file system. A Blu-ray has one near the start and two near the end. Here, both at the end are missing.
+
+```
+Normal:  [anchor]......................[anchor]...[anchor]
+Here:    [anchor]......................
+```
+
+- **What you may notice:** most players use the first anchor. One that looks at the end may not recognise the ISO.
+- **What the change does:** it writes the missing anchors into empty sectors near the end. If those are in use, nothing is changed.
+
+### Set by `-realtime-streams`
+
+Blu-ray discs mark their video files with the file type `RealtimeFile`. Some ISOs mark them as ordinary files.
+
+- **What you may notice:** usually nothing. A player that checks the type may treat the files differently.
+- **What the change does:** it sets the type of all `.m2ts` and `.ssif` files. The video data stays the same.
+
+### What cannot be repaired
+
+These are shown as `RE-RIP`. The data is not in the ISO, so the disc has to be ripped again.
+
+| Message | Meaning |
+| --- | --- |
+| Video data is missing | Parts of the video are filled with zeros |
+| Video data is still encrypted | There is no decrypted copy in the ISO |
+| Video data is damaged | Parts of the video are not valid, and there is no good copy |
+| Image cut short | The end of the ISO file is missing, often after an interrupted copy |
+| Incomplete 2D clip | A clip is shorter than the disc says, and there is no second copy |
+| SSIF file missing | A 3D playlist needs an SSIF that is not in the ISO |
 
 ## Building
 
@@ -106,11 +228,7 @@ A line starts with one of these words:
 
 A clip that needs a repair is repaired completely, including its layout. `-optional` only decides about clips and images whose data is intact.
 
-What the less obvious descriptions mean:
-
-- **Split at odd points:** the SSIF holds the left and right eye views in alternating blocks, and the ISO's file table lists it in several pieces. Here a piece ends in the middle of a block instead of between two blocks. All data is there and in the right order, but a player that expects whole blocks may stutter or fail in 3D. The change moves the split points in the file table; no video data is touched.
-- **Stored separately from the SSIF:** the ISO holds a second copy of the clip instead of one that is shared by 2D and 3D playback, as on a disc.
-- **Partly encrypted:** some blocks are still encrypted in one place, while the ISO also holds the same blocks decrypted. The repair copies the decrypted blocks over the encrypted ones. It does not break any encryption, so it cannot help if there is no decrypted copy.
+[The repairs explained](#the-repairs-explained) describes each problem in plain words.
 
 `-chatty` adds a table with one line for each clip that has a problem:
 

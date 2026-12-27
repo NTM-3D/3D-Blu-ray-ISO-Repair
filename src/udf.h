@@ -9,7 +9,8 @@
 #define BS 2048
 #define PKT 192
 #define MAX_EXT 0x3FFFF800u
-#define JOURNAL_MAGIC "UDFFIX01"
+#define JOURNAL_MAGIC_V1 "UDFFIX01" /* no image identity */
+#define JOURNAL_MAGIC "UDFFIX02"
 #define UDF_FT_REALTIME 249
 
 typedef struct { uint64_t sec; unsigned char data[BS]; } PendingSec;
@@ -22,6 +23,10 @@ typedef struct {
     PendingSec *pending;
     size_t pending_count;
     size_t pending_cap;
+    uint32_t *index;      /* open-addressed map: sector -> pending slot + 1 */
+    size_t index_cap;     /* power of two, or 0 */
+    unsigned char *cache; /* read cache for single sectors */
+    uint64_t *cache_tag;  /* cache line number + 1, or 0 */
 } Image;
 
 typedef struct {

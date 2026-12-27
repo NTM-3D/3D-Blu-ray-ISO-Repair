@@ -85,6 +85,9 @@ void image_close(Image *img) {
     if (!img) return;
     if (img->f) fclose(img->f);
     free(img->pending);
+    free(img->index);
+    free(img->cache);
+    free(img->cache_tag);
     free(img->path);
     free(img);
 }
@@ -93,9 +96,29 @@ void image_grow(Image *img, uint64_t new_size) {
     if (new_size > img->size) img->size = new_size;
 }
 
+static size_t index_slot(const Image *img, uint64_t sec) {
+    size_t mask = img->index_cap - 1;
+    size_t h = (size_t)((sec * 0x9E3779B97F4A7C15ULL) >> 20) & mask;
+    while (img->index[h] && img->pending[img->index[h]-1].sec != sec) h = (h+1) & mask;
+    return h;
+}
+
+static void index_rebuild(Image *img) {
+    size_t cap = 256;
+    while (cap < img->pending_count * 4) cap *= 2;
+    free(img->index);
+    img->index = NULL;
+    img->index = xmalloc(cap*sizeof(uint32_t));
+    memset(img->index,0,cap*sizeof(uint32_t));
+    img->index_cap = cap;
+    for (size_t i=0;i<img->pending_count;i++)
+        img->index[index_slot(img, img->pending[i].sec)] = (uint32_t)i+1;
+}
+
 static PendingSec *find_pending(Image *img, uint64_t sec) {
-    for (size_t i=0;i<img->pending_count;i++) if (img->pending[i].sec==sec) return &img->pending[i];
-    return NULL;
+    if (!img->pending_count) return NULL;
+    uint32_t v = img->index[index_slot(img, sec)];
+    return v ? &img->pending[v-1] : NULL;
 }
 
 unsigned char *image_read(Image *img, uint64_t off, size_t n) {
@@ -123,8 +146,31 @@ unsigned char *image_read(Image *img, uint64_t off, size_t n) {
     return d;
 }
 
+#define CACHE_LINES 256
+#define CACHE_BYTES (32*BS)
+
+/* Metadata is read one sector at a time, so fetch it in larger pieces. */
 unsigned char *image_sector(Image *img, uint64_t sec) {
-    return image_read(img, sec*BS, BS);
+    uint64_t line = sec / (CACHE_BYTES/BS);
+    if (find_pending(img, sec) || (line+1)*CACHE_BYTES > img->orig_size)
+        return image_read(img, sec*BS, BS);
+    if (!img->cache) {
+        img->cache = xmalloc((size_t)CACHE_LINES*CACHE_BYTES);
+        img->cache_tag = xmalloc(CACHE_LINES*sizeof(uint64_t));
+        memset(img->cache_tag,0,CACHE_LINES*sizeof(uint64_t));
+    }
+    size_t slot = (size_t)(line % CACHE_LINES);
+    unsigned char *data = img->cache + slot*CACHE_BYTES;
+    if (img->cache_tag[slot] != line+1) {
+        img->cache_tag[slot] = 0;
+        if (_fseeki64(img->f, (long long)(line*CACHE_BYTES), SEEK_SET) != 0 ||
+            fread(data,1,CACHE_BYTES,img->f) != CACHE_BYTES)
+            return image_read(img, sec*BS, BS);
+        img->cache_tag[slot] = line+1;
+    }
+    unsigned char *out = xmalloc(BS);
+    memcpy(out, data + (sec % (CACHE_BYTES/BS))*BS, BS);
+    return out;
 }
 
 void image_put(Image *img, uint64_t sec, const unsigned char *data) {
@@ -137,6 +183,8 @@ void image_put(Image *img, uint64_t sec, const unsigned char *data) {
         }
         p = &img->pending[img->pending_count++];
         p->sec = sec;
+        if (img->pending_count*2 > img->index_cap) index_rebuild(img);
+        else img->index[index_slot(img, sec)] = (uint32_t)img->pending_count;
     }
     memcpy(p->data, data, BS);
 }
@@ -160,6 +208,12 @@ void image_restore(Image *img, ImageSnap *snap) {
     img->size = snap->size;
     snap->pending = NULL;
     snap->pending_count = snap->pending_cap = 0;
+    index_rebuild(img);
+}
+
+static int pending_cmp(const void *a, const void *b) {
+    uint64_t x = ((const PendingSec*)a)->sec, y = ((const PendingSec*)b)->sec;
+    return (x>y) - (x<y);
 }
 
 int image_apply(Image *img) {
@@ -180,14 +234,8 @@ int image_apply(Image *img) {
     uint32_t cnt = (uint32_t)img->pending_count;
     memcpy(hdr+8, &cnt, 4);
     if (fwrite(hdr,1,12,j) != 12) { fclose(j); udf_error("Cannot write undo journal."); }
-    /* sort pending by sec */
-    /* simple insertion sort */
-    for (size_t a=1;a<img->pending_count;a++) {
-        PendingSec tmp = img->pending[a];
-        size_t b=a;
-        while (b>0 && img->pending[b-1].sec > tmp.sec) { img->pending[b]=img->pending[b-1]; b--; }
-        img->pending[b]=tmp;
-    }
+    qsort(img->pending, img->pending_count, sizeof(PendingSec), pending_cmp);
+    index_rebuild(img);
     for (size_t i=0;i<img->pending_count;i++) {
         uint64_t sec = img->pending[i].sec;
         if (fwrite(&sec,1,8,j) != 8) { fclose(j); udf_error("Cannot write undo journal."); }
@@ -222,6 +270,7 @@ int image_apply(Image *img) {
     }
     int n = (int)img->pending_count;
     img->pending_count = 0;
+    if (img->cache_tag) memset(img->cache_tag,0,CACHE_LINES*sizeof(uint64_t));
     return n;
 }
 

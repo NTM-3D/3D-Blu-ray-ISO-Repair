@@ -130,8 +130,8 @@ A folder path processes every `.iso` file directly inside it and prints one row 
 ```
 ISO           Issues  Status
 ------------  ------  ----------------------------
-a_broken.iso      10  Fixable: Stream file table repair: 1; Stream file table repair: 9
-b_layout.iso       1  Compatibility only, fixable: SSIF extent alignment repair: 1
+a_broken.iso      10  Fixable: Stream file table repair: 1; Layout only: Stream file table repair: 9
+b_layout.iso       1  Compatibility only, fixable: Layout only: SSIF extent alignment repair: 1
 c_damaged.iso      1  Unrecoverable: About 64% of the stream data is missing (filled with zeros)
 ```
 

@@ -920,7 +920,11 @@ static void process_image(const char *path,Options *opt,FolderResult *r){
     for(size_t i=0;i<rep->findings_count;i++) add_text(what,sizeof(what),rep->findings[i].text);
     for(int s=SEV_LOST;s>=SEV_COMPAT;s--){
         report_format_repair_counts(rep,s,"; ",counts,sizeof(counts));
-        if(counts[0]) add_text(what,sizeof(what),counts);
+        if(!counts[0]) continue;
+        if(s==SEV_COMPAT) add_text(what,sizeof(what),"Layout only:");
+        size_t used=strlen(what);
+        if(s==SEV_COMPAT) snprintf(what+used,sizeof(what)-used," %s",counts);
+        else add_text(what,sizeof(what),counts);
     }
     if(rep->metadata_repaired) add_text(what,sizeof(what),"Metadata partition repair");
     if(rep->metadata_fragmented) add_text(what,sizeof(what),"Fragmented metadata needs review");

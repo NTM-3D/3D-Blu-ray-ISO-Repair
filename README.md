@@ -2,11 +2,16 @@
 
 3D Blu-ray ISO Repair repairs UDF allocation tables in 3D Blu-ray ISO images. It finds 3D clip pairs whose `.m2ts` view files and SSIF containers no longer agree, then rewrites the affected file entries, growing the ISO when the metadata needs more room.
 
-It repairs three related defects:
+It repairs these defects:
 
-- Truncated or missing `.m2ts` allocation descriptors
+- Truncated or missing `.m2ts` or SSIF allocation descriptors
+- Blocks that a ripper left AACS-encrypted in the SSIF or the `.m2ts` while the other holds a decrypted copy
 - SSIF extents that cut through interleaved chunks
 - `.m2ts` view files that point at standalone data instead of the interleaved SSIF data
+
+The last two leave the data intact and only bother some players. They are listed separately, and `-skip-compat` leaves them alone.
+
+It also reports what cannot be repaired: images that are cut off, filled with zeros or still encrypted. Stream data is checked by sampling, so small gaps can go unnoticed.
 
 ## Playback problems this fixes
 
@@ -45,7 +50,7 @@ gcc -O2 -std=c11 -Wall -Wextra -o 3d_bluray_iso_repair.exe \
 
 On Windows the executable carries a `VERSIONINFO` resource from `src/version.rc`. `build.bat` needs `gcc` and `windres` on `PATH`, or the `CC` and `RC` environment variables pointing to them.
 
-When metadata must grow, the tool relocates the small metadata partition and its mirror into contiguous extents, placing the mirror before the primary metadata. It updates the volume integrity sizes and keeps the end anchors outside the physical partition. This avoids readers losing access to allocation descriptors in a second metadata extent, but readers that cannot follow allocation extent descriptors may still not support the repaired stream files. Growth is refused if the existing metadata mirror or integrity information is inconsistent.
+When metadata must grow, the tool relocates the small metadata partition and its mirror into contiguous extents, placing the mirror before the primary metadata. It updates the volume integrity sizes and keeps the end anchors outside the physical partition. This avoids readers losing access to allocation descriptors in a second metadata extent, but readers that cannot follow allocation extent descriptors may still not support the repaired stream files. Single descriptors that differ between the metadata and its mirror are kept as they are; growth is refused if the mirror is damaged or the integrity information is inconsistent.
 
 The tool detects an end anchor overlapping an empty mirror block alongside inconsistent integrity sizes. It validates the remaining metadata before staging a contiguous relocation. Other fragmented metadata layouts are reported as potentially incompatible and are not automatically compacted.
 
@@ -65,7 +70,8 @@ Run with no arguments, `-h` or `-help` to print the built-in help.
 | `-undo` | Restore the original sectors of a single ISO |
 | `-order DB\|BD` | Force the interleaving chunk order instead of auto-detecting it |
 | `-chatty` | Show detailed technical output (single ISO mode) |
-| `-no-data-check` | Skip the MPEG-TS sync-byte probes |
+| `-no-data-check` | Skip all checks that read stream data |
+| `-skip-compat` | Leave intact clips alone that differ only in extent layout |
 | `-realtime-streams` | Set `.m2ts` and `.ssif` UDF file types to `RealtimeFile` (249); single ISO mode only |
 | `-show-all` | In folder mode, also list ISOs that have no issues |
 | `-h`, `-help` | Print help |
@@ -78,8 +84,9 @@ The default run reports the image size, the number of clips, playlists and 3D cl
 test.iso (42.86 GiB)
 72 clips, 62 playlists, 10 3D clip pairs.
 
-Can repair: 10 clip pair(s).
-  SSIF extent alignment repair: 1
+Broken, can be repaired: 1 clip pair(s).
+  Stream file table repair: 1
+Intact, but laid out in a way some players dislike: 9 clip pair(s).
   Stream file table repair: 9
 
 Run again with -apply to write the repairs.
@@ -87,13 +94,11 @@ Run again with -apply to write the repairs.
 
 `-chatty` adds the per-pair analysis, including the detected interleaving order and each file's expected and actual allocation.
 
-With `-apply`, the repaired file entries are written and the result is verified by re-reading the image:
+Before anything is written, the planned changes are checked against the original image: no other file may change, repaired files must keep the data they had, and no readable stream data may be overwritten. With `-apply`, the changes are then written and the image is read again to confirm them:
 
 ```
-Repairs written successfully.
-
-Verifying the repaired image...
-All 3D clip pairs are consistent now.
+The planned changes were checked against the original image.
+Repairs written and verified.
 ```
 
 `-realtime-streams` sets the UDF file type of `.m2ts` and `.ssif` entries to `RealtimeFile` (249) and updates their descriptor checksums. It does not change media data and works with one ISO at a time.
@@ -113,6 +118,8 @@ test.iso.udffix-undo
 Restored 99 sector(s). Image is back to its previous state.
 ```
 
+The journal only works on the image it was made for. `-undo` refuses if the image was replaced or changed since. Journals from version 0.2 and earlier still work, but cannot be matched to their image.
+
 Keep the journal until the repaired image has been tested. An existing journal prevents a second `-apply` from overwriting it.
 If a `.udffix-undo.done` file already exists, archive it before running `-undo`; the tool will not overwrite the previous journal.
 
@@ -123,14 +130,16 @@ A folder path processes every `.iso` file directly inside it and prints one row 
 ```
 ISO           Issues  Status
 ------------  ------  ----------------------------
-a_broken.iso      10  Fixable: SSIF extent alignment repair: 1; Stream file table repair: 9
+a_broken.iso      10  Fixable: Stream file table repair: 1; Stream file table repair: 9
+b_layout.iso       1  Compatibility only, fixable: SSIF extent alignment repair: 1
+c_damaged.iso      1  Unrecoverable: About 64% of the stream data is missing (filled with zeros)
 ```
 
-Without `-apply`, the status is `Fixable` or `Not fixable`. With `-apply`, fixable ISOs are repaired and verified; unfixable ISOs are left untouched and reported. Clean ISOs are skipped unless `-show-all` is given.
+Without `-apply`, the status is `Fixable`, `Compatibility only`, `Not fixable` or `Unrecoverable`. With `-apply`, fixable ISOs are repaired and verified; unfixable ISOs are left untouched and reported. Clean ISOs are skipped unless `-show-all` is given.
 
 ### Interleaving order
 
-The chunk order is detected from MPEG-TS sync bytes in the streams. `-order` forces `DB` or `BD`; `-no-data-check` skips the probes.
+The chunk order follows from the sectors the SSIF shares with its `.m2ts` files. Where they share none, it is detected from the video stream IDs of the base (0x1011) and dependent (0x1012) view. `-order` limits this detection to `DB` or `BD`, and a wrong choice is refused. `-no-data-check` skips it.
 
 ## Safety
 

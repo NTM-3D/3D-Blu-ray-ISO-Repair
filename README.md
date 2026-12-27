@@ -8,10 +8,11 @@ It repairs these defects:
 - Blocks that a ripper left AACS-encrypted in the SSIF or the `.m2ts` while the other holds a decrypted copy
 - SSIF extents that cut through interleaved chunks
 - `.m2ts` view files that point at standalone data instead of the interleaved SSIF data
+- Missing volume anchors at the end of the image
 
-The last two leave the data intact and only bother some players. They are listed separately, and `-skip-compat` leaves them alone.
+The last three leave the data intact and only bother some players. They are listed separately, and `-skip-compat` leaves them alone.
 
-It also reports what cannot be repaired: images that are cut off, filled with zeros or still encrypted. Stream data is checked by sampling, so small gaps can go unnoticed.
+It also reports what cannot be repaired: images that are cut off, filled with zeros or still encrypted, truncated 2D clips and missing SSIF files. Stream data is checked by sampling, so small gaps can go unnoticed; `-full-check` reads all of it.
 
 ## Playback problems this fixes
 
@@ -71,7 +72,8 @@ Run with no arguments, `-h` or `-help` to print the built-in help.
 | `-order DB\|BD` | Force the interleaving chunk order instead of auto-detecting it |
 | `-chatty` | Show detailed technical output (single ISO mode) |
 | `-no-data-check` | Skip all checks that read stream data |
-| `-skip-compat` | Leave intact clips alone that differ only in extent layout |
+| `-full-check` | Read all stream data instead of samples; takes as long as copying the image |
+| `-skip-compat` | Leave images alone whose data is intact and that differ only in layout |
 | `-realtime-streams` | Set `.m2ts` and `.ssif` UDF file types to `RealtimeFile` (249); single ISO mode only |
 | `-show-all` | In folder mode, also list ISOs that have no issues |
 | `-h`, `-help` | Print help |
@@ -94,14 +96,14 @@ Run again with -apply to write the repairs.
 
 `-chatty` adds the per-pair analysis, including the detected interleaving order and each file's expected and actual allocation.
 
-Before anything is written, the planned changes are checked against the original image: no other file may change, repaired files must keep the data they had, and no readable stream data may be overwritten. With `-apply`, the changes are then written and the image is read again to confirm them:
+Before anything is written, the planned changes are checked against the original image: no other file may change, repaired files must keep the data they had, and no readable stream data may be overwritten. With `-apply`, files that will be replaced by another copy are compared in full first. Then the changes are written and the image is read again to confirm them:
 
 ```
 The planned changes were checked against the original image.
 Repairs written and verified.
 ```
 
-`-realtime-streams` sets the UDF file type of `.m2ts` and `.ssif` entries to `RealtimeFile` (249) and updates their descriptor checksums. It does not change media data and works with one ISO at a time.
+`-realtime-streams` sets the UDF file type of `.m2ts` and `.ssif` entries to `RealtimeFile` (249) and updates their descriptor checksums. It does not change media data and works with one ISO at a time. A note is shown for images that lack this type.
 
 ### Undo
 

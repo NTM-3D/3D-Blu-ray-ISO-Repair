@@ -36,7 +36,7 @@ static void help(void) {
     printf("  -chatty               Show detailed technical output (single ISO mode)\n");
     printf("  -no-data-check        Skip all checks that read stream data\n");
     printf("  -full-check           Read all stream data instead of samples (slow)\n");
-    printf("  -skip-compat          Leave intact clips alone that differ only in extent layout\n");
+    printf("  -skip-compat          Leave images alone that differ only in layout, not in data\n");
     printf("  -realtime-streams     Set .m2ts/.ssif UDF file types to RealtimeFile (single ISO)\n");
     printf("  -show-all             In folder mode, also list ISOs that have no issues\n");
 }

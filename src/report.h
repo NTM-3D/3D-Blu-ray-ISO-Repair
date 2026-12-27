@@ -2,7 +2,14 @@
 #define REPORT_H
 #include "udf.h"
 
-typedef struct { char stem[64]; char dstem[64]; char status[160]; } PairStatus;
+/* How bad a finding is. */
+typedef enum {
+    SEV_COMPAT, /* data is intact; some players may still stumble */
+    SEV_BROKEN, /* files read wrong data */
+    SEV_LOST    /* data is missing from the image and cannot be restored */
+} Severity;
+
+typedef struct { char stem[64]; char dstem[64]; char status[160]; int severity; } PairStatus;
 
 typedef struct {
     char name[128];
@@ -29,7 +36,7 @@ struct Report {
 Report *report_create(int chatty);
 void report_free(Report *r);
 void report_say(Report *r, const char *fmt, ...);
-void report_pair_status(Report *r, const char *stem, const char *dstem, const char *status);
+void report_pair_status(Report *r, const char *stem, const char *dstem, const char *status, int severity);
 void report_pair_set_status(Report *r, const char *stem, const char *status);
 void report_change(Report *r, const char *name, uint64_t old_size, uint64_t new_size, size_t n_extents, size_t n_aed);
 void report_repair_kind(Report *r, const char *stem, const char *label);

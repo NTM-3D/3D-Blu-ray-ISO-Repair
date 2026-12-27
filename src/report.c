@@ -37,7 +37,7 @@ int report_pair_is_blocking(const PairStatus *p) {
     return strncmp(p->status,"Cannot repair",13)==0 || strncmp(p->status,"REFUSED",7)==0;
 }
 
-void report_pair_status(Report *r, const char *stem, const char *dstem, const char *status) {
+void report_pair_status(Report *r, const char *stem, const char *dstem, const char *status, int severity) {
     if (r->pairs_count==r->pairs_cap) {
         r->pairs_cap = r->pairs_cap ? r->pairs_cap*2 : 16;
         r->pairs = realloc(r->pairs, r->pairs_cap*sizeof(PairStatus));
@@ -45,6 +45,7 @@ void report_pair_status(Report *r, const char *stem, const char *dstem, const ch
     }
     PairStatus *p=&r->pairs[r->pairs_count++];
     memset(p,0,sizeof(*p));
+    p->severity=severity;
     if (stem) strncpy(p->stem,stem,sizeof(p->stem)-1);
     if (dstem) strncpy(p->dstem,dstem,sizeof(p->dstem)-1);
     if (status) strncpy(p->status,status,sizeof(p->status)-1);

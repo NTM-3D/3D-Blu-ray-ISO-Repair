@@ -1,5 +1,6 @@
 #include "repair.h"
 #include "report.h"
+#include "stream.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,9 +9,6 @@
 #include <sys/stat.h>
 #include <ctype.h>
 #include <strings.h>
-
-#define KIND_A 1  /* rebuild m2ts files from SSIF */
-#define KIND_B 2  /* rebuild SSIF from m2ts files */
 
 static void *xm(size_t n){ void*p=malloc(n?n:1); if(!p) udf_error("Out of memory."); return p; }
 
@@ -56,16 +54,11 @@ static void sa_push(StrArr *a,const char *s){
     if(a->count==a->cap){a->cap=a->cap?a->cap*2:16; a->items=realloc(a->items,a->cap*sizeof(char*)); if(!a->items)udf_error("Out of memory.");}
     a->items[a->count++]=strdup(s);
 }
-static void pair_set(PairArr *a,const char *b,const char *d){
-    for(size_t i=0;i<a->count;i++){
-        if(strcasecmp(a->items[i].base,b)==0){ strcpy(a->items[i].dep,d); return; }
-    }
+static void pair_add(PairArr *a,const char *b,const char *d){
+    for(size_t i=0;i<a->count;i++)
+        if(strcasecmp(a->items[i].base,b)==0 && strcasecmp(a->items[i].dep,d)==0) return;
     if(a->count==a->cap){a->cap=a->cap?a->cap*2:16; a->items=realloc(a->items,a->cap*sizeof(Pair)); if(!a->items)udf_error("Out of memory.");}
     strcpy(a->items[a->count].base,b); strcpy(a->items[a->count].dep,d); a->count++;
-}
-static const char *pair_find(PairArr *a,const char *base){
-    for(size_t i=0;i<a->count;i++) if(strcasecmp(a->items[i].base,base)==0) return a->items[i].dep;
-    return NULL;
 }
 static Clpi *clpi_find(ClpiArr *a,const char *stem){
     for(size_t i=0;i<a->count;i++) if(strcasecmp(a->items[i].stem,stem)==0) return &a->items[i].c;
@@ -74,6 +67,15 @@ static Clpi *clpi_find(ClpiArr *a,const char *stem){
 static void ea_push(ExtArr *a,Extent e){
     if(a->count==a->cap){a->cap=a->cap?a->cap*2:16; a->items=realloc(a->items,a->cap*sizeof(Extent)); if(!a->items)udf_error("Out of memory.");}
     a->items[a->count++]=e;
+}
+
+/* Like ea_push, but joins extents that touch on the disc. */
+static void ea_append(ExtArr *a,Extent e){
+    if(a->count){
+        Extent *p=&a->items[a->count-1];
+        if(p->ref==e.ref && p->len%BS==0 && p->lbn+p->len/BS==e.lbn && p->len+e.len<=MAX_EXT){ p->len+=e.len; return; }
+    }
+    ea_push(a,e);
 }
 
 static ExtArr slice_extents(Extent *ex,size_t ex_count,uint64_t off,uint64_t length){
@@ -95,416 +97,402 @@ static ExtArr slice_extents(Extent *ex,size_t ex_count,uint64_t off,uint64_t len
     return out;
 }
 
-static int node_ok(Udf *u,Node *n,uint64_t expected,size_t min_extents){
-    if(!n) return 0;
-    size_t ec; Extent *ex=extents_of(u,n,&ec);
-    if(!ex) return 0;
-    if(n->info!=expected){free(ex);return 0;}
-    uint64_t total=0; for(size_t i=0;i<ec;i++) total+=ex[i].len;
-    if(total!=expected){free(ex);return 0;}
-    if(ec<min_extents){free(ex);return 0;}
-    for(size_t i=0;i<ec;i++){
-        uint64_t sec=udf_sector_of(u,ex[i].ref,ex[i].lbn,0);
-        if(sec*BS+ex[i].len>u->img->size){free(ex);return 0;}
-    }
-    free(ex);
-    return 1;
+static void stem_of_name(const char *name,char *out,size_t outsize){
+    size_t i=0; while(name[i] && name[i]!='.' && i+1<outsize){ out[i]=name[i]; i++; }
+    out[i]=0;
 }
 
-static int is_physically_contiguous(Extent *ex,size_t n){
-    if(n==0) return 0;
-    for(size_t i=1;i<n;i++){
-        if(ex[i-1].ref!=ex[i].ref) return 0;
-        if(ex[i].lbn != ex[i-1].lbn + (ex[i-1].len+BS-1)/BS) return 0;
-    }
-    return 1;
+static int node_ok(Udf *u,Node *n,uint64_t expected){
+    if(!n || n->info!=expected) return 0;
+    size_t ec; Extent *ex=extents_of(u,n,&ec);
+    if(!ex) return 0;
+    uint64_t total=0; for(size_t i=0;i<ec;i++) total+=ex[i].len;
+    free(ex);
+    RunList r;
+    int ok=total==expected && runs_of(u,n,&r);
+    if(ok) runs_free(&r);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ */
 /* Interleaving layout                                                 */
 /* ------------------------------------------------------------------ */
 
-typedef struct { char *keys; int *idxs; uint64_t *sizes; size_t count; } Layout;
+typedef struct { char key; int idx; uint64_t size; uint64_t spos, vpos; } Chunk; /* positions in bytes */
+typedef struct { Chunk *items; size_t count; } Layout;
 
-static void layout_free(Layout *l){ free(l->keys); free(l->idxs); free(l->sizes); memset(l,0,sizeof(*l)); }
-
-static void interleave_layout(const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order,Layout *out){
-    memset(out,0,sizeof(*out));
+/* Chunks alternate; if one view has more chunks, the rest follow at the end. */
+static Layout interleave_layout(const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
     if(nB<=0||nD<=0) udf_error("Empty CLPI interleaving table.");
-    int paired=(nB<nD)?nB:nD;
-    size_t count=(size_t)paired*2;
-    if(nB!=nD){ if(nD==1) count+=(size_t)(nB-1); else if(nB==1) count+=(size_t)(nD-1); else udf_error("Unsupported asymmetric CLPI tables (%d base, %d dependent chunks).",nB,nD); }
-    out->keys=xm(count);
-    out->idxs=xm(count*sizeof(int));
-    out->sizes=xm(count*sizeof(uint64_t));
-    out->count=count;
-    size_t at=0;
-    for(int i=0;i<paired;i++){
-        for(int o=0;order[o];o++){
-            char k=order[o];
-            if(at>=count) udf_error("Internal interleaving layout error.");
-            out->keys[at]=k;
-            out->idxs[at]=i;
-            out->sizes[at]=(k=='B')?(uint64_t)cB[i]:(uint64_t)cD[i];
-            at++;
+    Layout l; l.count=0; l.items=xm(((size_t)nB+(size_t)nD)*sizeof(Chunk));
+    uint64_t s=0,vB=0,vD=0;
+    for(int i=0;i<nB||i<nD;i++){
+        for(int o=0;o<2;o++){
+            int isB=order[o]=='B';
+            if(i>=(isB?nB:nD)) continue;
+            Chunk *c=&l.items[l.count++];
+            uint64_t *v=isB?&vB:&vD;
+            c->key=order[o]; c->idx=i; c->size=isB?cB[i]:cD[i];
+            c->spos=s; c->vpos=*v; s+=c->size; *v+=c->size;
         }
     }
-    if(nB==nD) return;
-    if(nD==1){ for(int i=1;i<nB;i++){ out->keys[at]='B'; out->idxs[at]=i; out->sizes[at]=(uint64_t)cB[i]; at++; } }
-    else { for(int i=1;i<nD;i++){ out->keys[at]='D'; out->idxs[at]=i; out->sizes[at]=(uint64_t)cD[i]; at++; } }
+    return l;
 }
 
-typedef struct { ExtArr *chunks; size_t count,cap; } ChunkVec;
-typedef struct { ChunkVec B,D; } ChunkSet;
+/* Only these asymmetric tables have a known order for the leftover chunks. */
+static int layout_known(int nB,int nD){ return nB==nD || nB==1 || nD==1; }
 
-static void chunkvec_push(ChunkVec *v,ExtArr e){
-    if(v->count==v->cap){v->cap=v->cap?v->cap*2:16; v->chunks=realloc(v->chunks,v->cap*sizeof(ExtArr)); if(!v->chunks)udf_error("Out of memory.");}
-    v->chunks[v->count++]=e;
-}
-static void chunkset_free(ChunkSet *s){
-    if(!s) return;
-    for(size_t i=0;i<s->B.count;i++) free(s->B.chunks[i].items);
-    for(size_t i=0;i<s->D.count;i++) free(s->D.chunks[i].items);
-    free(s->B.chunks); free(s->D.chunks);
-    memset(s,0,sizeof(*s));
-}
-
-/* Layout order puts B and D chunks into alternating lists. */
-static void build_per_chunk(Extent *exS,size_t exS_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order,ChunkSet *out){
-    memset(out,0,sizeof(*out));
-    Layout l; interleave_layout(cB,nB,cD,nD,order,&l);
-    uint64_t pos=0;
-    for(size_t i=0;i<l.count;i++){
-        ExtArr p=slice_extents(exS,exS_count,pos,l.sizes[i]);
-        chunkvec_push(l.keys[i]=='B'?&out->B:&out->D,p);
-        pos+=l.sizes[i];
-    }
-    layout_free(&l);
-}
-
-static int try_build_per_chunk(Extent *exS,size_t exS_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order,ChunkSet *out){
-    ErrCtx *saved=g_err;
-    memset(out,0,sizeof(*out));
-    if(!saved){ build_per_chunk(exS,exS_count,cB,nB,cD,nD,order,out); return 1; }
-    ErrCtx local; g_err=&local;
-    int ok=1;
-    if(setjmp(local.jb)) ok=0;
-    else build_per_chunk(exS,exS_count,cB,nB,cD,nD,order,out);
-    g_err=saved;
-    if(!ok) chunkset_free(out);
-    return ok;
-}
-
-static void flatten_chunks(ChunkVec *v,ExtArr *out){
-    for(size_t i=0;i<v->count;i++) for(size_t j=0;j<v->chunks[i].count;j++) ea_push(out,v->chunks[i].items[j]);
-}
-
-static int extents_match_ssif(Udf *u,Node *B,Node *D,Extent *exS,size_t exS_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD){
-    size_t ecB,ecD;
-    Extent *actB=extents_of(u,B,&ecB);
-    Extent *actD=extents_of(u,D,&ecD);
-    if(!actB||!actD){ free(actB); free(actD); return 1; }
-    const char *orders[2]={"DB","BD"};
-    for(int oi=0;oi<2;oi++){
-        ChunkSet cs;
-        if(!try_build_per_chunk(exS,exS_count,cB,nB,cD,nD,orders[oi],&cs)) continue;
-        ExtArr flatB,flatD; memset(&flatB,0,sizeof(flatB)); memset(&flatD,0,sizeof(flatD));
-        flatten_chunks(&cs.B,&flatB);
-        flatten_chunks(&cs.D,&flatD);
-        int matchB=(flatB.count==ecB);
-        if(matchB) for(size_t i=0;i<ecB;i++) if(flatB.items[i].ref!=actB[i].ref||flatB.items[i].lbn!=actB[i].lbn||flatB.items[i].len!=actB[i].len){matchB=0;break;}
-        int matchD=(flatD.count==ecD);
-        if(matchD) for(size_t i=0;i<ecD;i++) if(flatD.items[i].ref!=actD[i].ref||flatD.items[i].lbn!=actD[i].lbn||flatD.items[i].len!=actD[i].len){matchD=0;break;}
-        free(flatB.items); free(flatD.items); chunkset_free(&cs);
-        if(matchB&&matchD){ free(actB); free(actD); return 1; }
-    }
-    free(actB); free(actD);
-    return 0;
-}
+static uint64_t sectors(uint64_t bytes){ return (bytes+BS-1)/BS; }
 
 /* ------------------------------------------------------------------ */
-/* SSIF rebuilding helpers                                             */
+/* Comparing the SSIF with its view files                              */
 /* ------------------------------------------------------------------ */
 
-static ExtArr build_ssif_from_views(Extent *exB,size_t exB_count,Extent *exD,size_t exD_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
-    ExtArr *viewB=xm((nB?nB:1)*sizeof(ExtArr));
-    ExtArr *viewD=xm((nD?nD:1)*sizeof(ExtArr));
-    memset(viewB,0,(nB?nB:1)*sizeof(ExtArr));
-    memset(viewD,0,(nD?nD:1)*sizeof(ExtArr));
-    uint64_t pos=0;
-    for(int i=0;i<nB;i++){ viewB[i]=slice_extents(exB,exB_count,pos,(uint64_t)cB[i]); pos+=(uint64_t)cB[i]; }
-    pos=0;
-    for(int i=0;i<nD;i++){ viewD[i]=slice_extents(exD,exD_count,pos,(uint64_t)cD[i]); pos+=(uint64_t)cD[i]; }
-    ExtArr out; memset(&out,0,sizeof(out));
-    Layout l; interleave_layout(cB,nB,cD,nD,order,&l);
-    for(size_t k=0;k<l.count;k++){
-        Extent *vp = (l.keys[k]=='B') ? viewB[l.idxs[k]].items : viewD[l.idxs[k]].items;
-        size_t vc = (l.keys[k]=='B') ? viewB[l.idxs[k]].count : viewD[l.idxs[k]].count;
-        for(size_t j=0;j<vc;j++){
-            if(out.count>0 && out.items[out.count-1].ref==vp[j].ref &&
-               out.items[out.count-1].lbn + (out.items[out.count-1].len+BS-1)/BS == vp[j].lbn &&
-               out.items[out.count-1].len + vp[j].len <= MAX_EXT) {
-                out.items[out.count-1].len += vp[j].len;
-            } else ea_push(&out,vp[j]);
-        }
-    }
-    layout_free(&l);
-    for(int i=0;i<nB;i++) free(viewB[i].items);
-    for(int i=0;i<nD;i++) free(viewD[i].items);
-    free(viewB); free(viewD);
-    return out;
-}
+typedef struct { Chunk c; ChunkState state; } Diff;
+typedef struct { char order[3]; Diff *diffs; size_t count; size_t shared_b,shared_d; } Compare;
 
-static int ssif_alignment_ok(Extent *exS,size_t exS_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
-    Layout l; interleave_layout(cB,nB,cD,nD,order,&l);
-    uint64_t *starts=xm((l.count+1)*sizeof(uint64_t));
-    size_t sc=0; starts[sc++]=0;
-    uint64_t pos=0;
-    for(size_t i=0;i<l.count;i++){ pos+=l.sizes[i]; starts[sc++]=pos; }
-    uint64_t off=0; int bad=0;
-    for(size_t i=0;i<exS_count;i++){
-        if(i>0){
-            int found=0;
-            for(size_t j=0;j<sc;j++) if(starts[j]==off){found=1;break;}
-            if(!found){bad=1;break;}
-        }
-        off+=exS[i].len;
-    }
-    free(starts); layout_free(&l);
-    return !bad;
-}
+static void compare_free(Compare *c){ free(c->diffs); memset(c,0,sizeof(*c)); }
 
-static int build_aligned_ssif_extents(Extent *exS,size_t exS_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order,ExtArr *out){
-    memset(out,0,sizeof(*out));
-    if(!exS || !is_physically_contiguous(exS,exS_count)) return 0;
-    uint64_t total=0; for(size_t i=0;i<exS_count;i++) total+=exS[i].len;
-    int ref=exS[0].ref; uint32_t start_lbn=exS[0].lbn;
-    Layout l; interleave_layout(cB,nB,cD,nD,order,&l);
-    uint64_t pos=0,cur=0;
+/* Chunks of the SSIF that do not use the same sectors as the view files. */
+static Compare compare_sectors(const RunList *S,const RunList *B,const RunList *D,
+                               const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
+    Compare r; memset(&r,0,sizeof(r));
+    strcpy(r.order,order);
+    Layout l=interleave_layout(cB,nB,cD,nD,order);
+    r.diffs=xm(l.count*sizeof(Diff));
     for(size_t i=0;i<l.count;i++){
-        uint64_t sz=l.sizes[i];
-        if(sz==0 || sz>MAX_EXT){ layout_free(&l); return 0; }
-        if(cur==0) cur=sz;
-        else if(cur+sz<=MAX_EXT) cur+=sz;
-        else {
-            if(pos%BS){ layout_free(&l); return 0; }
-            Extent e; e.ref=ref; e.lbn=start_lbn+(uint32_t)(pos/BS); e.len=cur; ea_push(out,e);
-            pos+=cur; cur=sz;
-        }
+        Chunk *c=&l.items[i];
+        RunList a=runs_slice(S,c->spos/BS,sectors(c->size));
+        RunList b=runs_slice(c->key=='B'?B:D,c->vpos/BS,sectors(c->size));
+        if(runs_equal(&a,&b)){ if(c->key=='B') r.shared_b++; else r.shared_d++; }
+        else { r.diffs[r.count].c=*c; r.diffs[r.count++].state=CHUNK_SAME; }
+        runs_free(&a); runs_free(&b);
     }
-    if(cur){
-        if(pos%BS){ layout_free(&l); return 0; }
-        Extent e; e.ref=ref; e.lbn=start_lbn+(uint32_t)(pos/BS); e.len=cur; ea_push(out,e);
-        pos+=cur;
-    }
-    layout_free(&l);
-    if(pos!=total){ free(out->items); memset(out,0,sizeof(*out)); return 0; }
-    for(size_t i=0;i<out->count;i++) if(out->items[i].len==0 || out->items[i].len>MAX_EXT){ free(out->items); memset(out,0,sizeof(*out)); return 0; }
-    return 1;
-}
-
-static int sync_ok_safe(Udf *u,int ref,uint32_t lbn){
-    ErrCtx *saved=g_err;
-    if(!saved) return udf_sync_ok(u,ref,lbn);
-    ErrCtx local; int ok=0;
-    g_err=&local;
-    if(setjmp(local.jb)==0) ok=udf_sync_ok(u,ref,lbn);
-    g_err=saved;
-    return ok;
+    free(l.items);
+    return r;
 }
 
 /* Sorted unique sample indexes: {0,1,2,n/2,n-3,n-2,n-1} within range. */
 static size_t sample_idx(size_t n,size_t *out){
-    long long cand[7];
-    int nc=0;
-    cand[nc++]=0; cand[nc++]=1; cand[nc++]=2;
-    cand[nc++]=(long long)(n/2);
-    cand[nc++]=(long long)n-3; cand[nc++]=(long long)n-2; cand[nc++]=(long long)n-1;
+    long long cand[7]={0,1,2,(long long)(n/2),(long long)n-3,(long long)n-2,(long long)n-1};
     size_t count=0;
-    for(int i=0;i<nc;i++){
+    for(int i=0;i<7;i++){
         if(cand[i]<0 || (unsigned long long)cand[i]>=n) continue;
         size_t v=(size_t)cand[i];
         int dup=0; for(size_t j=0;j<count;j++) if(out[j]==v){dup=1;break;}
         if(!dup) out[count++]=v;
     }
-    for(size_t i=1;i<count;i++){ size_t t=out[i]; size_t j=i; while(j>0&&out[j-1]>t){out[j]=out[j-1];j--;} out[j]=t; }
     return count;
 }
 
-static void stem_of_name(const char *name,char *out,size_t outsize){
-    size_t i=0; while(name[i] && name[i]!='.' && i+1<outsize){ out[i]=name[i]; i++; }
-    out[i]=0;
+/* Does the SSIF hold base and dependent stream data where `order` puts it?
+   1 = yes, -1 = no, 0 = cannot tell. */
+static int check_order(Image *img,const RunList *S,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
+    Layout l=interleave_layout(cB,nB,cD,nD,order);
+    size_t idx[7]; size_t ni=sample_idx((size_t)(nB>nD?nB:nD),idx);
+    int seenB=0,seenD=0,wrong=0;
+    for(size_t i=0;i<l.count && !wrong;i++){
+        Chunk *c=&l.items[i];
+        int wanted=0; for(size_t j=0;j<ni;j++) if(idx[j]==(size_t)c->idx) wanted=1;
+        if(!wanted) continue;
+        char v=stream_view_at(img,S,c->spos/BS,c->size/BS);
+        if(!v) continue;
+        if(v!=c->key) wrong=1;
+        else if(v=='B') seenB=1;
+        else seenD=1;
+    }
+    free(l.items);
+    return wrong?-1:(seenB&&seenD);
+}
+
+static ExtArr build_ssif_from_views(Extent *exB,size_t exB_count,Extent *exD,size_t exD_count,const uint64_t *cB,int nB,const uint64_t *cD,int nD,const char *order){
+    ExtArr out; memset(&out,0,sizeof(out));
+    Layout l=interleave_layout(cB,nB,cD,nD,order);
+    for(size_t k=0;k<l.count;k++){
+        Chunk *c=&l.items[k];
+        ExtArr v=c->key=='B'?slice_extents(exB,exB_count,c->vpos,c->size):slice_extents(exD,exD_count,c->vpos,c->size);
+        for(size_t j=0;j<v.count;j++) ea_append(&out,v.items[j]);
+        free(v.items);
+    }
+    free(l.items);
+    return out;
+}
+
+/* Extents of one view, one or more per chunk, cut out of the SSIF. */
+static ExtArr build_view_from_ssif(Extent *exS,size_t exS_count,const Layout *l,char key){
+    ExtArr out; memset(&out,0,sizeof(out));
+    for(size_t k=0;k<l->count;k++){
+        if(l->items[k].key!=key) continue;
+        ExtArr v=slice_extents(exS,exS_count,l->items[k].spos,l->items[k].size);
+        for(size_t j=0;j<v.count;j++) ea_push(&out,v.items[j]);
+        free(v.items);
+    }
+    return out;
+}
+
+static int ssif_alignment_ok(Extent *exS,size_t exS_count,const Layout *l){
+    uint64_t off=0; size_t c=0;
+    for(size_t i=0;i+1<exS_count;i++){
+        off+=exS[i].len;
+        while(c<l->count && l->items[c].spos<off) c++;
+        if(c==l->count || l->items[c].spos!=off) return 0;
+    }
+    return 1;
+}
+
+/* Same data, but extents end only where a chunk ends. Returns 0 if a chunk
+   itself is stored in two places. */
+static int build_aligned_ssif_extents(Extent *exS,size_t exS_count,const Layout *l,ExtArr *out){
+    memset(out,0,sizeof(*out));
+    for(size_t k=0;k<l->count;k++){
+        ExtArr v=slice_extents(exS,exS_count,l->items[k].spos,l->items[k].size);
+        ExtArr one; memset(&one,0,sizeof(one));
+        for(size_t j=0;j<v.count;j++) ea_append(&one,v.items[j]);
+        int ok=one.count==1;
+        if(ok) ea_append(out,one.items[0]);
+        free(v.items); free(one.items);
+        if(!ok){ free(out->items); memset(out,0,sizeof(*out)); return 0; }
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
 /* Repair planner                                                      */
 /* ------------------------------------------------------------------ */
 
-static void plan_pair(Udf *u,Options *opt,Report *rep,int kind,const char *stem,const char *dstem,
-                      Node *B,Node *D,Node *S,const uint64_t *cB,int nB,const uint64_t *cD,int nD,int okB,int okD){
-    (void)stem; (void)dstem;
-    int n=nB;
-    int ref_alloc=S->alloc;
-    if(ref_alloc!=0 && ref_alloc!=1) udf_error("Reference file uses embedded allocation.");
-    int chosen_alloc=ref_alloc;
+#define FIX_REALIGN 1  /* cut SSIF extents at chunk boundaries */
+#define FIX_BASE    2  /* rebuild the base view from the SSIF */
+#define FIX_DEP     4  /* rebuild the dependent view from the SSIF */
+#define FIX_SSIF    8  /* rebuild the SSIF from the view files */
+#define FIX_DECRYPT 16 /* replace encrypted blocks by their decrypted copy */
+
+typedef struct {
+    char stem[64],dstem[64];
+    int fix;
+    Node *B,*D,*S;
+    uint64_t *cB,*cD;
+    int nB,nD;
+    Compare cmp;       /* order and differing chunks */
+} Todo;
+
+static void todo_free(Todo *t){
+    node_free(t->B); node_free(t->D); node_free(t->S);
+    free(t->cB); free(t->cD); compare_free(&t->cmp);
+}
+
+static void rewrite(Udf *u,Report *rep,Node *n,ExtArr *ex,uint64_t length,int alloc,int counts_aed){
+    for(size_t i=0;i<rep->fixed_count;i++)
+        if(strcasecmp(rep->fixed[i],n->name)==0) udf_error("%s is shared by several 3D clips that need different repairs.",n->name);
+    uint64_t sum=0; for(size_t i=0;i<ex->count;i++) sum+=ex->items[i].len;
+    if(sum!=length) udf_error("%s: Rebuilt extents do not sum to the file length.",n->name);
+    int n_aed=udf_rewrite_file(u,n,ex->items,ex->count,length,alloc,counts_aed,rep);
+    char oldsz[64],newsz[64]; fmt_size(n->info,oldsz,sizeof(oldsz)); fmt_size(length,newsz,sizeof(newsz));
+    report_say(rep,"  * %s: %s -> %s (%zu -> %zu extents, %d descriptor block(s))",n->name,oldsz,newsz,n->ads.count,ex->count,n_aed);
+    report_change(rep,n->name,n->info,length,ex->count,(size_t)n_aed);
+    report_mark_fixed(rep,n->name);
+}
+
+static void plan_pair(Udf *u,Report *rep,Todo *t){
+    Node *S=t->S;
+    if(S->alloc!=0 && S->alloc!=1) udf_error("Reference file uses embedded allocation.");
+    int counts_aed=S->chain.count>0 && S->lbr==(S->info+BS-1)/BS+S->chain.count;
+    uint64_t eB=0,eD=0;
+    for(int i=0;i<t->nB;i++) eB+=t->cB[i];
+    for(int i=0;i<t->nD;i++) eD+=t->cD[i];
+    report_say(rep,"   Interleaving chunk order: %c,%c",t->cmp.order[0],t->cmp.order[1]);
+
+    if(t->fix&FIX_DECRYPT){
+        report_repair_kind(rep,t->stem,"Encrypted block repair");
+        RunList rs,rb,rd;
+        if(!runs_of(u,S,&rs)||!runs_of(u,t->B,&rb)||!runs_of(u,t->D,&rd)) udf_error("Stream allocations could not be read.");
+        size_t n=0;
+        for(size_t i=0;i<t->cmp.count;i++){
+            Diff *d=&t->cmp.diffs[i];
+            const RunList *v=d->c.key=='B'?&rb:&rd;
+            uint64_t s=d->c.spos/BS, p=d->c.vpos/BS, len=sectors(d->c.size);
+            if(d->state==CHUNK_SSIF_ENCRYPTED) n+=chunk_decrypt(u->img,&rs,s,v,p,len);
+            else if(d->state==CHUNK_VIEW_ENCRYPTED) n+=chunk_decrypt(u->img,v,p,&rs,s,len);
+        }
+        runs_free(&rs); runs_free(&rb); runs_free(&rd);
+        report_say(rep,"  * %s: %zu encrypted sectors replaced by their decrypted copy",S->name,n);
+        return;
+    }
 
     size_t exS_count=0;
     Extent *exS=extents_of(u,S,&exS_count);
-    if(!exS) udf_error("SSIF allocation is not readable.");
 
-    const char *orders[2];
-    int norders=0;
-    if(opt->order[0]) orders[norders++]=opt->order;
-    else { orders[norders++]="DB"; orders[norders++]="BD"; }
-
-    const char *chosen=NULL;
-    for(int oi=0;oi<norders;oi++){
-        const char *order=orders[oi];
-        if(!opt->no_data_check){
-            ChunkSet cs;
-            if(!try_build_per_chunk(exS,exS_count,cB,nB,cD,nD,order,&cs)) continue;
-            Extent probes[32];
-            size_t np=0;
-            size_t idxs[7]; size_t ni=sample_idx((size_t)n,idxs);
-            const char *keys="BD";
-            for(int ki=0;ki<2;ki++){
-                ChunkVec *v = (keys[ki]=='B')?&cs.B:&cs.D;
-                for(size_t ii=0;ii<ni;ii++){
-                    size_t i=idxs[ii];
-                    if(i<v->count && v->chunks[i].count>0 && np<32) probes[np++]=v->chunks[i].items[0];
-                }
-            }
-            int allok=(np>0);
-            for(size_t pi=0;pi<np && allok;pi++) if(!sync_ok_safe(u,probes[pi].ref,probes[pi].lbn)) allok=0;
-            chunkset_free(&cs);
-            if(allok){ chosen=order; break; }
-        } else { chosen=order; break; }
-    }
-    if(!chosen) udf_error("Neither DB nor BD interleaving order matched the TS packet data on disc.");
-    report_say(rep,"   Interleaving chunk order: %c,%c",chosen[0],chosen[1]);
-
-    char avail[128];
-
-    if(kind==KIND_B){
-        stem_of_name(S->name,avail,sizeof(avail));
-        report_repair_kind(rep,avail,"SSIF file table repair");
+    if(t->fix&FIX_SSIF){
+        report_repair_kind(rep,t->stem,"SSIF file table repair");
         size_t ecB,ecD;
-        Extent *exB=extents_of(u,B,&ecB);
-        Extent *exD=extents_of(u,D,&ecD);
-        if(!exB || !exD){ free(exB); free(exD); udf_error("Valid view-file allocations could not be read."); }
-        ExtArr newS=build_ssif_from_views(exB,ecB,exD,ecD,cB,nB,cD,nD,chosen);
-        uint64_t expected=0; for(int i=0;i<nB;i++) expected+=(uint64_t)cB[i]; for(int i=0;i<nD;i++) expected+=(uint64_t)cD[i];
-        uint64_t sum=0; for(size_t i=0;i<newS.count;i++) sum+=newS.items[i].len;
-        if(sum!=expected){ free(exB); free(exD); free(newS.items); udf_error("Rebuilt SSIF extents do not sum to the stream length."); }
-        int counts_aed = S->chain.count>0 && S->lbr == (S->info+BS-1)/BS + S->chain.count;
-        int n_aed=udf_rewrite_file(u,S,newS.items,newS.count,expected,chosen_alloc,counts_aed,rep);
-        char oldsz[64],newsz[64]; fmt_size(S->info,oldsz,sizeof(oldsz)); fmt_size(expected,newsz,sizeof(newsz));
-        if(n_aed) report_say(rep,"  * %s: %s -> %s (%zu extents, %d descriptor block(s))",S->name,oldsz,newsz,newS.count,n_aed);
-        else report_say(rep,"  * %s: %s -> %s (%zu extents)",S->name,oldsz,newsz,newS.count);
-        report_change(rep,S->name,S->info,expected,newS.count,(size_t)n_aed);
-        report_mark_fixed(rep,S->name);
+        Extent *exB=extents_of(u,t->B,&ecB), *exD=extents_of(u,t->D,&ecD);
+        if(!exB||!exD) udf_error("Valid view-file allocations could not be read.");
+        ExtArr newS=build_ssif_from_views(exB,ecB,exD,ecD,t->cB,t->nB,t->cD,t->nD,t->cmp.order);
+        rewrite(u,rep,S,&newS,eB+eD,S->alloc,counts_aed);
         free(newS.items); free(exB); free(exD); free(exS);
         return;
     }
 
-    if(kind==KIND_A && is_physically_contiguous(exS,exS_count) && !ssif_alignment_ok(exS,exS_count,cB,nB,cD,nD,chosen)){
-        stem_of_name(S->name,avail,sizeof(avail));
-        report_repair_kind(rep,avail,"SSIF extent alignment repair");
+    if(!exS) udf_error("SSIF allocation is not readable.");
+    Layout l=interleave_layout(t->cB,t->nB,t->cD,t->nD,t->cmp.order);
+    if(t->fix&FIX_REALIGN){
         ExtArr newS;
-        if(!build_aligned_ssif_extents(exS,exS_count,cB,nB,cD,nD,chosen,&newS))
-            udf_error("Cannot build chunk-aligned SSIF extents.");
-        uint64_t sum=0; for(size_t i=0;i<newS.count;i++) sum+=newS.items[i].len;
-        if(sum!=S->info){ free(newS.items); udf_error("Chunk-aligned SSIF extents do not sum to SSIF file length."); }
-        int counts_aed = S->chain.count>0 && S->lbr == (S->info+BS-1)/BS + S->chain.count;
-        udf_rewrite_file(u,S,newS.items,newS.count,S->info,chosen_alloc,counts_aed,rep);
-        report_say(rep,"  * %s: SSIF extents realigned to chunk boundaries (%zu -> %zu extents)",S->name,exS_count,newS.count);
-        report_mark_realigned(rep,avail);
-        report_change(rep,S->name,S->info,S->info,newS.count,0);
-        report_mark_fixed(rep,S->name);
-        free(exS); exS=newS.items; exS_count=newS.count;
-        okB=0; okD=0;
+        if(build_aligned_ssif_extents(exS,exS_count,&l,&newS)){
+            report_repair_kind(rep,t->stem,"SSIF extent alignment repair");
+            rewrite(u,rep,S,&newS,S->info,S->alloc,counts_aed);
+            free(exS); exS=newS.items; exS_count=newS.count;
+        } else if(t->fix==FIX_REALIGN) udf_error("Cannot build chunk-aligned SSIF extents.");
     }
+    if(t->fix&(FIX_BASE|FIX_DEP)) report_repair_kind(rep,t->stem,"Stream file table repair");
+    if(t->fix&FIX_BASE){
+        ExtArr e=build_view_from_ssif(exS,exS_count,&l,'B');
+        rewrite(u,rep,t->B,&e,eB,S->alloc,counts_aed); free(e.items);
+    }
+    if(t->fix&FIX_DEP){
+        ExtArr e=build_view_from_ssif(exS,exS_count,&l,'D');
+        rewrite(u,rep,t->D,&e,eD,S->alloc,counts_aed); free(e.items);
+    }
+    free(l.items); free(exS);
+}
 
-    stem_of_name(S->name,avail,sizeof(avail));
-    if(!report_repair_kind_get(rep,avail)) report_repair_kind(rep,avail,"Stream file table repair");
+/* ------------------------------------------------------------------ */
+/* Diagnosis                                                           */
+/* ------------------------------------------------------------------ */
 
-    ChunkSet sets;
-    build_per_chunk(exS,exS_count,cB,nB,cD,nD,chosen,&sets);
+/* Decides what is wrong with a pair. Sets t->fix and the severity, and returns
+   the status text. "Cannot repair" texts leave t->fix at 0. */
+static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int okD,int okS,int *severity){
+    Image *img=u->img;
+    int known=layout_known(t->nB,t->nD);
+    RunList rs,rb,rd; memset(&rs,0,sizeof(rs)); memset(&rb,0,sizeof(rb)); memset(&rd,0,sizeof(rd));
+    const char *orders[2]={"DB","BD"};
+    const char *status=NULL;
+    *severity=SEV_BROKEN;
+    if(!t->B||!t->D) return "Cannot repair. A stream file is missing.";
+    if(okB) runs_of(u,t->B,&rb);
+    if(okD) runs_of(u,t->D,&rd);
+    if(okS) runs_of(u,t->S,&rs);
 
-    if(!opt->no_data_check){
-        Extent probes[64]; size_t np=0;
-        size_t idxs[7]; size_t ni=sample_idx((size_t)n,idxs);
-        const char *keys="BD";
-        for(int ki=0;ki<2;ki++){
-            ChunkVec *v=(keys[ki]=='B')?&sets.B:&sets.D;
-            for(size_t ii=0;ii<ni;ii++){
-                size_t i=idxs[ii];
-                if(i<v->count && v->chunks[i].count>0 && np<64) probes[np++]=v->chunks[i].items[0];
-            }
+    if(!okS){
+        if(!okB||!okD) status="Cannot repair. No complete data source.";
+        else if(!known) status="Cannot repair. Unsupported asymmetric clip tables.";
+        else if(t->S->info>t->B->info+t->D->info) status="Cannot repair. The SSIF is larger than its clips.";
+        else if(!opt->no_data_check && (stream_view_at(img,&rb,0,runs_total(&rb))!='B' || stream_view_at(img,&rd,0,runs_total(&rd))!='D'))
+            status="Cannot repair. The stream files do not hold the expected 3D views.";
+        else {
+            /* The chunk stored first on the disc comes first in the SSIF. */
+            strcpy(t->cmp.order,opt->order[0]?opt->order:rd.items[0].sec<rb.items[0].sec?"DB":"BD");
+            t->fix=FIX_SSIF;
+            status="Needs repair.";
         }
-        int allok=1;
-        for(size_t pi=0;pi<np && allok;pi++) if(!sync_ok_safe(u,probes[pi].ref,probes[pi].lbn)) allok=0;
-        if(!allok){ chunkset_free(&sets); free(exS); udf_error("MPEG-TS sync-byte verification failed after order selection."); }
-        report_say(rep,"   Data verification: %zu chunk boundaries validated.",np);
+        goto done;
+    }
 
-        int have_sample=0; Extent sample_target; memset(&sample_target,0,sizeof(sample_target));
-        if(sets.B.count>0 && sets.B.chunks[0].count>0){ sample_target=sets.B.chunks[0].items[0]; have_sample=1; }
-        else if(sets.D.count>0 && sets.D.chunks[0].count>0){ sample_target=sets.D.chunks[0].items[0]; have_sample=1; }
-        if(have_sample){
-            int scrambled=0;
-            unsigned char *blk=udf_read_blocks(u,sample_target.ref,sample_target.lbn,1);
-            int maxp=(int)(BS/PKT); if(maxp>10) maxp=10;
-            for(int p_idx=0;p_idx<maxp;p_idx++){
-                unsigned char *pkt=blk+p_idx*PKT;
-                if(pkt[4]==0x47){
-                    int pid=((pkt[5]&0x1F)<<8)|pkt[6];
-                    if(pid!=0 && pid!=0x100 && pid!=0x1FFF){
-                        if(((pkt[7]>>6)&3)!=0){ scrambled=1; break; }
-                    }
-                }
-            }
-            free(blk);
-            if(scrambled) report_say(rep,"   WARNING: Video stream packets appear AACS encrypted. Virtual drive players may fail unless decrypted!");
+    if(okB&&okD){
+        for(int o=0;o<2;o++){
+            Compare c=compare_sectors(&rs,&rb,&rd,t->cB,t->nB,t->cD,t->nD,orders[o]);
+            if(!t->cmp.order[0] || c.count<t->cmp.count){ compare_free(&t->cmp); t->cmp=c; }
+            else compare_free(&c);
         }
     }
-
-    int counts_aed = S->chain.count>0 && S->lbr == (S->info+BS-1)/BS + S->chain.count;
-
-    ChunkVec *targets[2];
-    const char *target_names[2];
-    Node *target_nodes[2];
-    uint64_t target_sizes[2];
-    int ntargets=0;
-    if(!okB){ targets[ntargets]=&sets.B; target_names[ntargets]=B->name; target_nodes[ntargets]=B; uint64_t s=0; for(int i=0;i<nB;i++) s+=(uint64_t)cB[i]; target_sizes[ntargets]=s; ntargets++; }
-    if(!okD){ targets[ntargets]=&sets.D; target_names[ntargets]=D->name; target_nodes[ntargets]=D; uint64_t s=0; for(int i=0;i<nD;i++) s+=(uint64_t)cD[i]; target_sizes[ntargets]=s; ntargets++; }
-
-    for(int ti=0;ti<ntargets;ti++){
-        ExtArr exts; memset(&exts,0,sizeof(exts));
-        flatten_chunks(targets[ti],&exts);
-        int n_aed=udf_rewrite_file(u,target_nodes[ti],exts.items,exts.count,target_sizes[ti],chosen_alloc,counts_aed,rep);
-        char oldsz[64],newsz[64]; fmt_size(target_nodes[ti]->info,oldsz,sizeof(oldsz)); fmt_size(target_sizes[ti],newsz,sizeof(newsz));
-        if(n_aed) report_say(rep,"  * %s: %s -> %s (%zu extents, %d descriptor block(s))",target_names[ti],oldsz,newsz,exts.count,n_aed);
-        else report_say(rep,"  * %s: %s -> %s (%zu extents)",target_names[ti],oldsz,newsz,exts.count);
-        report_change(rep,target_names[ti],target_nodes[ti]->info,target_sizes[ti],exts.count,(size_t)n_aed);
-        report_mark_fixed(rep,target_names[ti]);
-        free(exts.items);
+    int shared=okB&&okD&&(t->cmp.shared_b||t->cmp.shared_d);
+    if(!shared){
+        /* No common sectors to go by, so look at the data. */
+        const char *found=NULL;
+        if(!known){ status="Cannot repair. Unsupported asymmetric clip tables."; goto done; }
+        for(int o=0;o<2 && !found;o++){
+            if(opt->order[0] && strcmp(opt->order,orders[o])) continue;
+            if(opt->no_data_check || check_order(img,&rs,t->cB,t->nB,t->cD,t->nD,orders[o])==1) found=orders[o];
+        }
+        if(!found){ status="Cannot repair. The SSIF does not hold both 3D views in a known order."; goto done; }
+        compare_free(&t->cmp);
+        if(okB&&okD) t->cmp=compare_sectors(&rs,&rb,&rd,t->cB,t->nB,t->cD,t->nD,found);
+        strcpy(t->cmp.order,found);
     }
-    chunkset_free(&sets); free(exS);
+
+    size_t ec; Extent *exS=extents_of(u,t->S,&ec);
+    Layout l=interleave_layout(t->cB,t->nB,t->cD,t->nD,t->cmp.order);
+    int aligned=exS && ssif_alignment_ok(exS,ec,&l);
+    if(!aligned){
+        ExtArr e;
+        if(build_aligned_ssif_extents(exS,ec,&l,&e)) free(e.items);
+        else { aligned=1; report_say(rep,"   Note: a chunk is stored in two places; extents left as they are."); }
+    }
+    free(l.items); free(exS);
+    int realign=aligned?0:FIX_REALIGN;
+
+    if(!okB||!okD){
+        t->fix=realign|(okB?0:FIX_BASE)|(okD?0:FIX_DEP);
+        /* Realigned extents cannot leave a view behind that was cut from the old ones. */
+        status="Needs repair.";
+        goto done;
+    }
+
+    int count[CHUNK_CONFLICT+1]={0};
+    int badviews=0,copies=0;
+    for(size_t i=0;i<t->cmp.count;i++){
+        Diff *d=&t->cmp.diffs[i];
+        const RunList *v=d->c.key=='B'?&rb:&rd;
+        int side=d->c.key=='B'?FIX_BASE:FIX_DEP;
+        if(!opt->no_data_check) d->state=chunk_compare(img,&rs,d->c.spos/BS,v,d->c.vpos/BS,sectors(d->c.size));
+        count[d->state]++;
+        if(d->state==CHUNK_VIEW_BAD) badviews|=side;
+        copies|=side;
+    }
+    if(t->cmp.count) report_say(rep,"   %zu chunk(s) are stored separately in the SSIF and the stream files.",t->cmp.count);
+    if(count[CHUNK_CONFLICT]) status="Cannot repair. SSIF and stream files hold different data.";
+    else if(count[CHUNK_BOTH_BAD]){ status="Cannot repair. Stream data is damaged in both copies."; *severity=SEV_LOST; }
+    else if(count[CHUNK_SSIF_BAD]&&count[CHUNK_VIEW_BAD]) status="Cannot repair. SSIF and stream files are both damaged.";
+    else if(count[CHUNK_SSIF_BAD]+count[CHUNK_VIEW_BAD] && count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED])
+        status="Cannot repair. Stream data is both damaged and encrypted.";
+    else if(count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED]) t->fix=FIX_DECRYPT;
+    else if(count[CHUNK_SSIF_BAD]) t->fix=FIX_SSIF;
+    else if(count[CHUNK_VIEW_BAD]) t->fix=realign|badviews;
+    else {
+        /* Discs may store the last base chunks twice, once for 2D and once for
+           3D playback, to shorten a jump. That is by design. */
+        int authored=t->cmp.count==0 || (t->cmp.shared_b && !(copies&FIX_DEP));
+        *severity=SEV_COMPAT;
+        t->fix=realign|(authored?0:copies);
+        if(!t->fix) status="OK";
+        else if(opt->skip_compat){ t->fix=0; status="Skipped. Compatibility difference only."; }
+    }
+    if(!status) status="Needs repair.";
+done:
+    runs_free(&rs); runs_free(&rb); runs_free(&rd);
+    return status;
+}
+
+/* The one dependent clip that belongs to an SSIF. Playlists can name several. */
+static Clpi *choose_dependent(Report *rep,PairArr *pairs,ClpiArr *clpi,const char *stem,Clpi *base,Node *S,char *out,size_t outsize,const char **why){
+    const char *fit=NULL,*only=NULL; int usable=0,named=0;
+    for(size_t i=0;i<pairs->count;i++){
+        if(strcasecmp(pairs->items[i].base,stem)) continue;
+        named++;
+        Clpi *c=clpi_find(clpi,pairs->items[i].dep);
+        if(!c||!c->sp_count) continue;
+        usable++; only=pairs->items[i].dep;
+        if(!fit && ((uint64_t)base->pkts+c->pkts)*PKT==S->info) fit=only;
+    }
+    if(!fit && usable==1) fit=only;
+    if(!fit && usable>1){ *why="Cannot repair. Several dependent clips, and none fits the SSIF."; return NULL; }
+    if(!fit && !named){
+        int n=0;
+        for(size_t i=0;i<clpi->count;i++){
+            Clpi *c=&clpi->items[i].c;
+            if(strcasecmp(clpi->items[i].stem,stem)==0 || !c->sp || c->sp_count!=base->sp_count) continue;
+            if(((uint64_t)base->pkts+c->pkts)*PKT==S->info){ fit=clpi->items[i].stem; n++; }
+        }
+        if(n!=1) fit=NULL;
+        else report_say(rep,"   Dependent clip %s identified from packet counts.",fit);
+    }
+    if(!fit){ *why="Skipped. No dependent clip found."; return NULL; }
+    snprintf(out,outsize,"%s",fit);
+    return clpi_find(clpi,fit);
 }
 
 /* ------------------------------------------------------------------ */
 /* Analysis                                                            */
 /* ------------------------------------------------------------------ */
-
-typedef struct {
-    char stem[64];
-    char dstem[64];
-    int kind;
-    Node *B,*D,*S;
-    uint64_t *cB,*cD;
-    int nB,nD;
-    int okB,okD;
-} Todo;
 
 static int cmp_strp(const void *a,const void *b){ return strcmp(*(const char**)a,*(const char**)b); }
 
@@ -568,7 +556,7 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
             if(!ok){ if(data) free(data); if(pn) node_free(pn); continue; }
             MplsPairs mp=parse_mpls_pairs(data,len);
             free(data); node_free(pn);
-            for(size_t j=0;j<mp.count;j++) pair_set(&pairs,mp.bases[j],mp.deps[j]);
+            for(size_t j=0;j<mp.count;j++) pair_add(&pairs,mp.bases[j],mp.deps[j]);
             mpls_pairs_free(&mp);
         }
         free(pl_dir.items);
@@ -598,7 +586,7 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         Clpi *basec=clpi_find(&clpi,stem);
         if(!basec || basec->sp_count==0){
             report_say(rep,"   No interleaving table in %s.clpi - skipped.",stem);
-            report_pair_status(rep,stem,NULL,"Skipped. No interleaving table.");
+            report_pair_status(rep,stem,NULL,"Skipped. No interleaving table.",SEV_COMPAT);
             continue;
         }
         char ssifname[256]; snprintf(ssifname,sizeof(ssifname),"%s.SSIF",stem);
@@ -607,31 +595,15 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         Node *S=udf_load(udf,sse->ref,sse->lbn,sse->name);
 
         char dbuf[64]; dbuf[0]=0;
-        const char *pdstem=pair_find(&pairs,stem);
-        if(pdstem) snprintf(dbuf,sizeof(dbuf),"%s",pdstem);
-        if(!pdstem){
-            char cand[64]; int ncand=0;
-            for(size_t i=0;i<clpi.count;i++){
-                if(strcasecmp(clpi.items[i].stem,stem)==0) continue;
-                Clpi *c=&clpi.items[i].c;
-                if(!c->sp || c->sp_count!=basec->sp_count) continue;
-                uint64_t exp=(uint64_t)(basec->pkts+c->pkts)*PKT;
-                if(exp!=S->info) continue;
-                snprintf(cand,sizeof(cand),"%s",clpi.items[i].stem);
-                ncand++;
-            }
-            if(ncand==1){
-                snprintf(dbuf,sizeof(dbuf),"%s",cand);
-                report_say(rep,"   Dependent clip %s identified from packet counts.",dbuf);
-            }
-        }
-        if(dbuf[0]==0 || !clpi_find(&clpi,dbuf) || clpi_find(&clpi,dbuf)->sp_count==0){
-            report_say(rep,"   Cannot determine dependent-view clip - skipped.");
-            report_pair_status(rep,stem,NULL,"Skipped. No dependent clip found.");
+        const char *why=NULL;
+        Clpi *depc=choose_dependent(rep,&pairs,&clpi,stem,basec,S,dbuf,sizeof(dbuf),&why);
+        if(!depc){
+            report_say(rep,"   %s",why);
+            report_pair_status(rep,stem,NULL,why,SEV_BROKEN);
+            if(why[0]=='C') rep->problems++;
             node_free(S);
             continue;
         }
-        Clpi *depc=clpi_find(&clpi,dbuf);
 
         size_t nB=0,nD=0;
         uint64_t *cB=chunk_sizes(basec,&nB);
@@ -642,12 +614,14 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         for(size_t i=0;i+1<nB;i++) if(cB[i]%BS) invalid=1;
         for(size_t i=0;i+1<nD;i++) if(cD[i]%BS) invalid=1;
         for(size_t i=1;i<basec->sp_count;i++) if(basec->sp[i-1]>=basec->sp[i]) invalid=1;
+        for(size_t i=1;i<depc->sp_count;i++) if(depc->sp[i-1]>=depc->sp[i]) invalid=1;
+        if(basec->sp[basec->sp_count-1]>=basec->pkts || depc->sp[depc->sp_count-1]>=depc->pkts) invalid=1;
         if(basec->sp[0]!=0) invalid=1;
         if(depc->sp[0]!=0) invalid=1;
         if(invalid){
             report_say(rep,"   Extent tables are invalid - skipped.");
             rep->problems++;
-            report_pair_status(rep,stem,dbuf,"Cannot repair. Invalid extent tables.");
+            report_pair_status(rep,stem,dbuf,"Cannot repair. Invalid extent tables.",SEV_BROKEN);
             free(cB); free(cD); node_free(S);
             continue;
         }
@@ -659,20 +633,9 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         Node *B=load_m2ts(udf,&streams_dir,stem);
         Node *D=load_m2ts(udf,&streams_dir,dbuf);
 
-        size_t min_extB=basec->sp_count;
-        size_t min_extD=depc->sp_count;
-        int okB=node_ok(udf,B,eB,min_extB);
-        int okD=node_ok(udf,D,eD,min_extD);
-        int okS=node_ok(udf,S,eS,1);
-        size_t exS_count=0;
-        Extent *exS=extents_of(udf,S,&exS_count);
-
-        if(okB && okD && okS && exS){
-            if(!extents_match_ssif(udf,B,D,exS,exS_count,cB,(int)nB,cD,(int)nD)){
-                report_say(rep,"   Extents valid but not SSIF-aligned - will repoint to SSIF data.");
-                okB=0; okD=0;
-            }
-        }
+        int okB=node_ok(udf,B,eB);
+        int okD=node_ok(udf,D,eD);
+        int okS=node_ok(udf,S,eS);
 
         report_say(rep,"   Base %s.m2ts (%llu bytes expected), Dependent %s.m2ts (%llu), SSIF %llu",
                    stem,(unsigned long long)eB,dbuf,(unsigned long long)eD,(unsigned long long)eS);
@@ -690,48 +653,27 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         }
         report_say(rep,"");
 
-        if(okB && okD && okS){
-            report_pair_status(rep,stem,dbuf,"OK");
-            if(B) node_free(B);
-            if(D) node_free(D);
-            if(S) node_free(S);
-            free(exS); free(cB); free(cD);
+        Todo t; memset(&t,0,sizeof(t));
+        snprintf(t.stem,sizeof(t.stem),"%s",stem); snprintf(t.dstem,sizeof(t.dstem),"%s",dbuf);
+        t.B=B; t.D=D; t.S=S; t.cB=cB; t.cD=cD; t.nB=(int)nB; t.nD=(int)nD;
+        int severity=SEV_BROKEN;
+        const char *status=diagnose(udf,opt,rep,&t,okB,okD,okS,&severity);
+        report_say(rep,"   %s",status);
+        report_pair_status(rep,stem,dbuf,status,severity);
+        if(!t.fix){
+            if(status[0]=='C') rep->problems++;
+            todo_free(&t);
             continue;
         }
-
-        int kind=0;
-        if(okS && B && D){
-            kind=KIND_A;
-            report_pair_status(rep,stem,dbuf,"Needs repair.");
-        } else if(okB && okD && S){
-            kind=KIND_B;
-            report_pair_status(rep,stem,dbuf,"Needs repair.");
-        } else {
-            report_say(rep,"   Cannot repair: No complete copy of stream data exists.");
-            rep->problems++;
-            report_pair_status(rep,stem,dbuf,"Cannot repair. No complete data source.");
-            if(B) node_free(B);
-            if(D) node_free(D);
-            if(S) node_free(S);
-            free(exS); free(cB); free(cD);
-            continue;
-        }
-
         if(todo_count==todo_cap){ todo_cap=todo_cap?todo_cap*2:16; todos=realloc(todos,todo_cap*sizeof(Todo)); if(!todos)udf_error("Out of memory."); }
-        Todo *t=&todos[todo_count++];
-        memset(t,0,sizeof(*t));
-        strcpy(t->stem,stem); strcpy(t->dstem,dbuf);
-        t->kind=kind; t->B=B; t->D=D; t->S=S;
-        t->cB=cB; t->cD=cD; t->nB=(int)nB; t->nD=(int)nD; t->okB=okB; t->okD=okD;
-        free(exS);
+        todos[todo_count++]=t;
     }
 
     if(todo_count) report_say(rep,"%s",opt->apply?"\nApplying Repairs:":"\nPlanned Repairs:");
 
     for(size_t volatile ti=0;ti<todo_count;ti++){
         Todo *t=&todos[ti];
-        report_say(rep,"\n  * Clip Pair: %s.m2ts / %s.m2ts (%s)",t->stem,t->dstem,
-                   t->kind==KIND_B?"rebuilding SSIF from m2ts":"rebuilding m2ts from SSIF");
+        report_say(rep,"\n  * Clip Pair: %s.m2ts / %s.m2ts",t->stem,t->dstem);
         ImageSnap snap; image_snapshot(udf->img,&snap);
         ErrCtx *saved=g_err;
         ErrCtx local;
@@ -739,10 +681,10 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         if(saved){
             g_err=&local;
             if(setjmp(local.jb)){ snprintf(emsg,sizeof(emsg),"%s",local.msg); failed=1; }
-            else plan_pair(udf,opt,rep,t->kind,t->stem,t->dstem,t->B,t->D,t->S,t->cB,t->nB,t->cD,t->nD,t->okB,t->okD);
+            else plan_pair(udf,rep,t);
             g_err=saved;
         } else {
-            plan_pair(udf,opt,rep,t->kind,t->stem,t->dstem,t->B,t->D,t->S,t->cB,t->nB,t->cD,t->nD,t->okB,t->okD);
+            plan_pair(udf,rep,t);
         }
         if(!failed){
             free(snap.pending);
@@ -756,10 +698,7 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
             char st[512]; snprintf(st,sizeof(st),"Cannot repair. %s",emsg);
             report_pair_set_status(rep,t->stem,st);
         }
-        if(t->B) node_free(t->B);
-        if(t->D) node_free(t->D);
-        if(t->S) node_free(t->S);
-        free(t->cB); free(t->cD);
+        todo_free(t);
     }
     free(todos);
 

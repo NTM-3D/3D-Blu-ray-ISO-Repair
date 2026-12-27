@@ -10,6 +10,7 @@ typedef struct {
     int show_all;
     int no_data_check;
     int skip_compat;
+    int full_check;
     int realtime_streams;
     char order[4]; /* "DB" or "BD" or "" */
 } Options;

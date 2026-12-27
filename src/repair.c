@@ -303,7 +303,6 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
     report_say(rep,"   Interleaving chunk order: %c,%c",t->cmp.order[0],t->cmp.order[1]);
 
     if(t->fix&FIX_DECRYPT){
-        report_repair_kind(rep,t->stem,"Encrypted block repair");
         RunList rs,rb,rd;
         if(!runs_of(u,S,&rs)||!runs_of(u,t->B,&rb)||!runs_of(u,t->D,&rd)) udf_error("Stream allocations could not be read.");
         size_t n=0;
@@ -317,7 +316,7 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
         runs_free(&rs); runs_free(&rb); runs_free(&rd);
         rep->decrypted+=n;
         report_say(rep,"  * %s: %zu encrypted sectors replaced by their decrypted copy",S->name,n);
-        return;
+        if(t->fix==FIX_DECRYPT){ report_repair_kind(rep,t->stem,"Encrypted block repair"); return; }
     }
 
     size_t exS_count=0;
@@ -353,6 +352,7 @@ static void plan_pair(Udf *u,Report *rep,Todo *t){
         ExtArr e=build_view_from_ssif(exS,exS_count,&l,'D');
         rewrite(u,rep,t->D,&e,eD,S->alloc,counts_aed); free(e.items);
     }
+    if(t->fix&FIX_DECRYPT) report_repair_kind(rep,t->stem,"Encrypted block repair");
     free(l.items); free(exS);
 }
 
@@ -368,6 +368,8 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
     RunList rs,rb,rd; memset(&rs,0,sizeof(rs)); memset(&rb,0,sizeof(rb)); memset(&rd,0,sizeof(rd));
     const char *orders[2]={"DB","BD"};
     const char *status=NULL;
+    /* Before a copy is given up for another, compare all of it. */
+    int full=opt->apply||opt->full_check;
     *severity=SEV_BROKEN;
     if(!t->B||!t->D) return "Cannot repair. A stream file is missing.";
     if(okB) runs_of(u,t->B,&rb);
@@ -424,7 +426,22 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
 
     if(!okB||!okD){
         t->fix=realign|(okB?0:FIX_BASE)|(okD?0:FIX_DEP);
-        /* Realigned extents cannot leave a view behind that was cut from the old ones. */
+        /* The other view may be a separate copy; bring both back in line. */
+        if(okB||okD){
+            Compare c=compare_sectors(&rs,&rb,&rd,t->cB,t->nB,t->cD,t->nD,t->cmp.order);
+            ChunkState worst=CHUNK_SAME;
+            for(size_t i=0;i<c.count;i++){
+                Chunk *k=&c.diffs[i].c;
+                if(!(k->key=='B'?okB:okD)) continue;
+                if(k->key=='D' || !c.shared_b) t->fix|=k->key=='B'?FIX_BASE:FIX_DEP;
+                if(opt->no_data_check) continue;
+                ChunkState st=chunk_compare(img,&rs,k->spos/BS,k->key=='B'?&rb:&rd,k->vpos/BS,sectors(k->size),full);
+                if(st!=CHUNK_SAME && st!=CHUNK_VIEW_BAD) worst=st;
+                else if(st==CHUNK_VIEW_BAD) t->fix|=k->key=='B'?FIX_BASE:FIX_DEP;
+            }
+            compare_free(&c);
+            if(worst!=CHUNK_SAME){ t->fix=0; status="Cannot repair. One stream file is incomplete and the SSIF does not match the other."; goto done; }
+        }
         status="Needs repair.";
         goto done;
     }
@@ -435,28 +452,29 @@ static const char *diagnose(Udf *u,Options *opt,Report *rep,Todo *t,int okB,int 
         Diff *d=&t->cmp.diffs[i];
         const RunList *v=d->c.key=='B'?&rb:&rd;
         int side=d->c.key=='B'?FIX_BASE:FIX_DEP;
-        if(!opt->no_data_check) d->state=chunk_compare(img,&rs,d->c.spos/BS,v,d->c.vpos/BS,sectors(d->c.size));
+        if(!opt->no_data_check) d->state=chunk_compare(img,&rs,d->c.spos/BS,v,d->c.vpos/BS,sectors(d->c.size),full);
         count[d->state]++;
         if(d->state==CHUNK_VIEW_BAD) badviews|=side;
         copies|=side;
     }
     if(t->cmp.count) report_say(rep,"   %zu chunk(s) are stored separately in the SSIF and the stream files.",t->cmp.count);
+    /* Discs may store the last base chunks twice, once for 2D and once for
+       3D playback, to shorten a jump. That is by design. */
+    int authored=t->cmp.count==0 || (t->cmp.shared_b && !(copies&FIX_DEP));
+    int layout=opt->skip_compat?0:realign|(authored?0:copies);
     if(count[CHUNK_CONFLICT]) status="Cannot repair. SSIF and stream files hold different data.";
     else if(count[CHUNK_BOTH_BAD]){ status="Cannot repair. Stream data is damaged in both copies."; *severity=SEV_LOST; }
     else if(count[CHUNK_SSIF_BAD]&&count[CHUNK_VIEW_BAD]) status="Cannot repair. SSIF and stream files are both damaged.";
     else if(count[CHUNK_SSIF_BAD]+count[CHUNK_VIEW_BAD] && count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED])
         status="Cannot repair. Stream data is both damaged and encrypted.";
-    else if(count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED]) t->fix=FIX_DECRYPT;
+    else if(count[CHUNK_SSIF_ENCRYPTED]+count[CHUNK_VIEW_ENCRYPTED]) t->fix=FIX_DECRYPT|layout;
     else if(count[CHUNK_SSIF_BAD]) t->fix=FIX_SSIF;
-    else if(count[CHUNK_VIEW_BAD]) t->fix=realign|badviews;
+    else if(count[CHUNK_VIEW_BAD]) t->fix=realign|badviews|layout;
     else {
-        /* Discs may store the last base chunks twice, once for 2D and once for
-           3D playback, to shorten a jump. That is by design. */
-        int authored=t->cmp.count==0 || (t->cmp.shared_b && !(copies&FIX_DEP));
         *severity=SEV_COMPAT;
-        t->fix=realign|(authored?0:copies);
-        if(!t->fix) status="OK";
-        else if(opt->skip_compat){ t->fix=0; status="Skipped. Compatibility difference only."; }
+        t->fix=layout;
+        if(!realign && authored) status="OK";
+        else if(!layout) status="Skipped. Compatibility difference only.";
     }
     if(!status) status="Needs repair.";
 done:
@@ -613,8 +631,9 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
         if(nB!=nD) report_say(rep,"   Asymmetric clip tables (%zu base, %zu dependent chunks).",nB,nD);
 
         int invalid=0;
-        for(size_t i=0;i+1<nB;i++) if(cB[i]%BS) invalid=1;
-        for(size_t i=0;i+1<nD;i++) if(cD[i]%BS) invalid=1;
+        /* 192-byte packets fill sectors only in groups of 32, one aligned unit. */
+        for(size_t i=0;i<nB;i++) if(cB[i]%UNIT_BYTES) invalid=1;
+        for(size_t i=0;i<nD;i++) if(cD[i]%UNIT_BYTES) invalid=1;
         for(size_t i=1;i<basec->sp_count;i++) if(basec->sp[i-1]>=basec->sp[i]) invalid=1;
         for(size_t i=1;i<depc->sp_count;i++) if(depc->sp[i-1]>=depc->sp[i]) invalid=1;
         if(basec->sp[basec->sp_count-1]>=basec->pkts || depc->sp[depc->sp_count-1]>=depc->pkts) invalid=1;

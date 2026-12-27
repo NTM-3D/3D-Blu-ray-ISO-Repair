@@ -26,10 +26,11 @@ int unit_same_seed(const unsigned char *a, const unsigned char *b);
 /* Which 3D view the stream data at `off` belongs to: 'B', 'D' or 0 if unknown. */
 char stream_view_at(Image *img, const RunList *l, uint64_t off, uint64_t n);
 
-/* What differs between a chunk in the SSIF and the same chunk in a view file. */
+/* What differs between a chunk in the SSIF and the same chunk in a view file.
+   Compares samples, or everything if `full` is set. */
 typedef enum { CHUNK_SAME, CHUNK_SSIF_ENCRYPTED, CHUNK_VIEW_ENCRYPTED,
                CHUNK_SSIF_BAD, CHUNK_VIEW_BAD, CHUNK_BOTH_BAD, CHUNK_CONFLICT } ChunkState;
-ChunkState chunk_compare(Image *img, const RunList *s, uint64_t spos, const RunList *v, uint64_t vpos, uint64_t n);
+ChunkState chunk_compare(Image *img, const RunList *s, uint64_t spos, const RunList *v, uint64_t vpos, uint64_t n, int full);
 /* Stage the decrypted copy over the encrypted one. Returns replaced sectors. */
 size_t chunk_decrypt(Image *img, const RunList *enc, uint64_t epos, const RunList *clear, uint64_t cpos, uint64_t n);
 #endif

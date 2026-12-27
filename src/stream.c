@@ -117,23 +117,33 @@ char stream_view_at(Image *img, const RunList *l, uint64_t off, uint64_t n) {
     return 0;
 }
 
-ChunkState chunk_compare(Image *img, const RunList *s, uint64_t spos, const RunList *v, uint64_t vpos, uint64_t n) {
+ChunkState chunk_compare(Image *img, const RunList *s, uint64_t spos, const RunList *v, uint64_t vpos, uint64_t n, int full) {
+    enum { BATCH = 128 };
     uint64_t units = n/UNIT_SECTORS;
-    uint64_t samples = units<COMPARE_UNITS ? units : COMPARE_UNITS;
     int senc=0, venc=0, sbad=0, vbad=0, conflict=0;
-    for (uint64_t k=0;k<samples;k++) {
-        uint64_t unit = samples>1 ? k*(units-1)/(samples-1) : 0;
-        unsigned char a[UNIT_BYTES], b[UNIT_BYTES];
-        if (!runs_read(img,s,spos+unit*UNIT_SECTORS,UNIT_SECTORS,a)) { sbad=1; continue; }
-        if (!runs_read(img,v,vpos+unit*UNIT_SECTORS,UNIT_SECTORS,b)) { vbad=1; continue; }
-        UnitState sa=unit_state(a,UNIT_BYTES), sb=unit_state(b,UNIT_BYTES);
-        if (sa != UNIT_CLEAR && sb != UNIT_CLEAR) { sbad=vbad=1; continue; }
-        if (sa == UNIT_CLEAR && sb == UNIT_CLEAR) { if (memcmp(a,b,UNIT_BYTES)) conflict=1; }
-        else if (sa == UNIT_ENCRYPTED && unit_same_seed(a,b)) senc=1;
-        else if (sb == UNIT_ENCRYPTED && unit_same_seed(a,b)) venc=1;
-        else if (sa != UNIT_CLEAR) sbad=1;
-        else vbad=1;
+    if (!units || n%UNIT_SECTORS) return CHUNK_CONFLICT; /* not whole aligned units: cannot judge */
+    uint64_t batch = full ? BATCH : 1;
+    uint64_t steps = full ? (units+BATCH-1)/BATCH : units<COMPARE_UNITS ? units : COMPARE_UNITS;
+    unsigned char *a = malloc((size_t)batch*UNIT_BYTES), *b = malloc((size_t)batch*UNIT_BYTES);
+    if (!a || !b) udf_error("Out of memory.");
+    for (uint64_t k=0;k<steps;k++) {
+        uint64_t unit = full ? k*BATCH : steps>1 ? k*(units-1)/(steps-1) : 0;
+        uint64_t count = units-unit<batch ? units-unit : batch;
+        int ra=runs_read(img,s,spos+unit*UNIT_SECTORS,count*UNIT_SECTORS,a);
+        int rb=runs_read(img,v,vpos+unit*UNIT_SECTORS,count*UNIT_SECTORS,b);
+        if (!ra || !rb) { sbad|=!ra; vbad|=!rb; continue; }
+        for (uint64_t i=0;i<count;i++) {
+            const unsigned char *x=a+i*UNIT_BYTES, *y=b+i*UNIT_BYTES;
+            UnitState sx=unit_state(x,UNIT_BYTES), sy=unit_state(y,UNIT_BYTES);
+            if (sx != UNIT_CLEAR && sy != UNIT_CLEAR) sbad=vbad=1;
+            else if (sx == UNIT_CLEAR && sy == UNIT_CLEAR) { if (memcmp(x,y,UNIT_BYTES)) conflict=1; }
+            else if (sx == UNIT_ENCRYPTED && unit_same_seed(x,y)) senc=1;
+            else if (sy == UNIT_ENCRYPTED && unit_same_seed(x,y)) venc=1;
+            else if (sx != UNIT_CLEAR) sbad=1;
+            else vbad=1;
+        }
     }
+    free(a); free(b);
     if (conflict) return CHUNK_CONFLICT;
     if ((sbad||senc) && (vbad||venc)) return CHUNK_BOTH_BAD;
     if (sbad) return CHUNK_SSIF_BAD;

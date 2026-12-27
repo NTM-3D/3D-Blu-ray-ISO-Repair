@@ -162,7 +162,7 @@ static const struct { const char *found, *fixed, *table; } problems[PK_COUNT] = 
     [PK_ENCRYPTED] = {"partly encrypted","decrypted","Partly encrypted"},
     [PK_DAMAGED]   = {"partly damaged","restored","Partly damaged"},
     [PK_COPY]      = {"stored separately from the SSIF","linked to the SSIF","Separate copy"},
-    [PK_LAYOUT]    = {"with an unusual SSIF layout","with a corrected SSIF layout","SSIF layout"},
+    [PK_LAYOUT]    = {"split at odd points; 3D may stutter on some players","with corrected split points","Odd split points"},
 };
 
 /* "Main movie", "3 clips" or "Main movie and 2 other clips". */

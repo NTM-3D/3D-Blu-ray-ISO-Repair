@@ -106,6 +106,12 @@ A line starts with one of these words:
 
 A clip that needs a repair is repaired completely, including its layout. `-optional` only decides about clips and images whose data is intact.
 
+What the less obvious descriptions mean:
+
+- **Split at odd points:** the SSIF holds the left and right eye views in alternating blocks, and the ISO's file table lists it in several pieces. Here a piece ends in the middle of a block instead of between two blocks. All data is there and in the right order, but a player that expects whole blocks may stutter or fail in 3D. The change moves the split points in the file table; no video data is touched.
+- **Stored separately from the SSIF:** the ISO holds a second copy of the clip instead of one that is shared by 2D and 3D playback, as on a disc.
+- **Partly encrypted:** some blocks are still encrypted in one place, while the ISO also holds the same blocks decrypted. The repair copies the decrypted blocks over the encrypted ones. It does not break any encryption, so it cannot help if there is no decrypted copy.
+
 `-chatty` adds a table with one line for each clip that has a problem:
 
 ```

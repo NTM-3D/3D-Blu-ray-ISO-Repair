@@ -39,11 +39,29 @@ Dependent .m2ts:        [right]      [right]      [right]
 
 The base `.m2ts` holds the view that 2D playback uses, and the dependent `.m2ts` adds the other eye. Which eye comes first differs between discs. The video is stored only once; the ISO's file table lists which pieces belong to which file. Most repairs correct that list and leave the video data alone.
 
+| Problem | Affects | Changed by |
+| --- | --- | --- |
+| [Cut short](#cut-short) | 2D and 3D | `-apply` |
+| [Incomplete SSIF](#incomplete-ssif) | 3D | `-apply` |
+| [Partly encrypted](#partly-encrypted) | 2D or 3D | `-apply` |
+| [Partly damaged](#partly-damaged) | 2D or 3D | `-apply` |
+| [File system metadata overlaps the end of the image](#file-system-metadata-overlaps-the-end-of-the-image) | Opening the ISO | `-apply` |
+| [Split at odd points](#split-at-odd-points) | 3D on some players | `-apply -optional` |
+| [Stored separately from the SSIF](#stored-separately-from-the-ssif) | 3D on some players | `-apply -optional` |
+| [End anchors missing](#end-anchors-missing) | Opening the ISO on some players | `-apply -optional` |
+| [Files without the RealtimeFile type](#files-without-the-realtimefile-type) | Some players | `-apply -realtime-streams` |
+
+Each entry below starts with the line the program shows.
+
 ### Repairs made by `-apply`
 
 These are shown as `REPAIR`. Players read wrong or incomplete data until they are fixed.
 
 #### Cut short
+
+```
+REPAIR    Main movie cut short: 1.99 GiB of 33.62 GiB readable (00339)
+```
 
 The file table lists only the first part of a `.m2ts` file. The rest of the movie is still in the ISO, because the SSIF lists all of it.
 
@@ -58,12 +76,27 @@ Repaired:       [left]       [left]       [left]       [left]
 
 #### Incomplete SSIF
 
+```
+REPAIR    Main movie with an incomplete SSIF: 1.99 GiB of 42.54 GiB readable (00339)
+```
+
 The opposite case: both `.m2ts` files are complete, but the SSIF is empty or cut short.
+
+```
+Base:           [left]       [left]       [left]
+Dependent:      [right]      [right]      [right]
+SSIF:           [right][left]  <- the list ends here
+Repaired:       [right][left][right][left][right][left]
+```
 
 - **What you may notice:** 2D works, but 3D stops early or does not start.
 - **What the repair does:** it rebuilds the list for the SSIF from the two `.m2ts` files.
 
 #### Partly encrypted
+
+```
+REPAIR    2 clips partly encrypted
+```
 
 Some blocks are still encrypted in one place, while the ISO holds the same blocks decrypted in another.
 
@@ -77,14 +110,34 @@ SSIF:    [right][left][ ???  ][ ??? ]
 
 #### Partly damaged
 
+```
+REPAIR    1 clip partly damaged (00339)
+```
+
 The SSIF and a `.m2ts` file use separate copies of the same blocks, and one copy is empty or unreadable.
+
+```
+SSIF:      [right][left][right][left]
+.m2ts:            [left]       [empty]
+Repaired:         [left]       [left]  <- now uses the block in the SSIF
+```
 
 - **What you may notice:** the picture breaks up, freezes or skips at that point.
 - **What the repair does:** it makes both files use the good copy.
 
 #### File system metadata overlaps the end of the image
 
-An ISO holds two copies of its file table. Here the second copy runs into the last sector of the ISO, which is reserved for something else.
+```
+REPAIR    File system metadata overlaps the end of the image
+```
+
+An ISO holds two copies of its file table. Here the second copy runs into the last sector of the ISO, which is reserved for an anchor, the signpost that tells a player where the file system is.
+
+```
+Normal:    [video][table][copy of table] [anchor]
+Here:      [video][table][copy of tab|anchor]  <- both want the last sector
+Repaired:  [video]..........[copy of table][table] [anchor]
+```
 
 - **What you may notice:** some players or virtual drives cannot open the ISO, or do not find all files.
 - **What the repair does:** it moves both copies to a free place at the end of the ISO, which grows by a few megabytes.
@@ -94,6 +147,10 @@ An ISO holds two copies of its file table. Here the second copy runs into the la
 These are shown as `OPTIONAL`. All video data is intact, and many players do not care. If an ISO plays well, it can be left as it is.
 
 #### Split at odd points
+
+```
+OPTIONAL  Main movie split at odd points; 3D may stutter on some players (00007)
+```
 
 The file table lists the SSIF in several pieces. Each piece should end between two blocks, but here some end in the middle of one.
 
@@ -107,6 +164,10 @@ Here:    [right][left][right][le | ft][right][left][right][left]
 
 #### Stored separately from the SSIF
 
+```
+OPTIONAL  12 clips stored separately from the SSIF
+```
+
 The ISO holds a second copy of the clip, instead of one that is shared by 2D and 3D playback as on a disc.
 
 ```
@@ -118,6 +179,10 @@ Here:    SSIF -> blocks,   .m2ts -> a copy of those blocks elsewhere
 - **What the change does:** it makes the `.m2ts` files use the blocks in the SSIF. The second copy stays in the ISO unused, so the ISO does not get smaller.
 
 #### End anchors missing
+
+```
+OPTIONAL  End anchors missing
+```
 
 An anchor tells a player where to find the file system. A Blu-ray has one near the start and two near the end. Here, both at the end are missing.
 
@@ -131,7 +196,18 @@ Here:    [anchor]......................
 
 ### Set by `-realtime-streams`
 
+#### Files without the RealtimeFile type
+
+```
+NOTE      133 stream files without the RealtimeFile type (-realtime-streams sets it)
+```
+
 Blu-ray discs mark their video files with the file type `RealtimeFile`. Some ISOs mark them as ordinary files.
+
+```
+Normal:  00001.m2ts  type: RealtimeFile
+Here:    00001.m2ts  type: ordinary file
+```
 
 - **What you may notice:** usually nothing. A player that checks the type may treat the files differently.
 - **What the change does:** it sets the type of all `.m2ts` and `.ssif` files. The video data stays the same.

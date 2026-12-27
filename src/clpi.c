@@ -5,12 +5,17 @@
 static void *xm(size_t n){ void*p=malloc(n?n:1); if(!p) udf_error("Out of memory."); return p; }
 static void *xr(void *p, size_t n){ void*q=realloc(p,n?n:1); if(!q) udf_error("Out of memory."); return q; }
 
+/* An extension block may be present but empty: just a zero length field. */
+static int has_extensions(const unsigned char *data, size_t len, uint32_t ext) {
+    return (size_t)ext + 4 > len || b32(data,ext) != 0;
+}
+
 Clpi parse_clpi(const unsigned char *data, size_t len) {
     Clpi c; memset(&c,0,sizeof(c));
     if (len < 60 || memcmp(data,"HDMV",4)!=0) return c;
     c.pkts = b32(data,56);
     uint32_t ext = b32(data,24);
-    if (ext) {
+    if (ext && has_extensions(data, len, ext)) {
         if ((size_t)ext + 12 > len) goto bad;
         unsigned nent = data[ext+11];
         for (unsigned i=0;i<nent;i++) {
@@ -55,7 +60,7 @@ MplsPairs parse_mpls_pairs(const unsigned char *data, size_t len) {
         memcpy(items[i], data+pos+2, 5);
         pos += 2 + (size_t)b16(data,pos);
     }
-    if (!ext) {
+    if (!ext || !has_extensions(data, len, ext)) {
         for (size_t i=0;i<item_count;i++) free(items[i]);
         free(items);
         return p;
@@ -80,9 +85,10 @@ MplsPairs parse_mpls_pairs(const unsigned char *data, size_t len) {
                 if (r+26 > len) goto bad;
                 char dep[6]; memset(dep,0,6); memcpy(dep, data+r+2, 5);
                 uint16_t sync = b16(data,r+24);
-                if ((stype==8 || stype==9) && item_count>0) {
-                    /* add pair */
-                    size_t base_idx = (sync < item_count) ? sync : 0;
+                /* Discs list spare sub-play items that sync to a play item the
+                   playlist does not have. They describe no pair. */
+                if ((stype==8 || stype==9) && sync < item_count) {
+                    size_t base_idx = sync;
                     p.count++;
                     p.bases = xr(p.bases, p.count*sizeof(char*));
                     p.deps = xr(p.deps, p.count*sizeof(char*));

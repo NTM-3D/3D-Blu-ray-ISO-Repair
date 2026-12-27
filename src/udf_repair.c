@@ -219,13 +219,14 @@ void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep) {
     for (uint32_t k=0; k<m->blocks; k++) {
         unsigned char *a = image_sector(u->img, udf_sector_of(u,1,k,0));
         if (has_mirror) {
+            /* Each copy keeps its own content, including harmless differences. */
             unsigned char *b = image_sector(u->img, udf_sector_of(u,1,k,1));
-            if (memcmp(a,b,BS))
-                udf_error("Cannot grow: metadata mirror differs at block %u.", k);
+            if (!udf_mirror_block_ok(a,b))
+                udf_error("Cannot grow: metadata mirror is damaged at block %u.", k);
+            image_put(u->img, part_start + mirror + k, b);
             free(b);
         }
         image_put(u->img, part_start + primary + k, a);
-        if (has_mirror) image_put(u->img, part_start + mirror + k, a);
         free(a);
     }
 

@@ -683,6 +683,14 @@ int udf_sync_ok(Udf *u, int ref, uint32_t lbn) {
     return ok;
 }
 
+/* Rippers patch single descriptors in the primary metadata only. Such a mirror
+   block is still sound: it holds a valid descriptor of the same type and place. */
+int udf_mirror_block_ok(const unsigned char *primary, const unsigned char *mirror) {
+    if (memcmp(primary, mirror, BS) == 0) return 1;
+    int id = tag_id(primary);
+    return id && tag_id(mirror) == id && u32(primary,12) == u32(mirror,12);
+}
+
 void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data) {
     PartMap *m = &u->maps[ref];
     uint64_t sec = udf_sector_of(u, ref, lbn, 0);
@@ -703,7 +711,7 @@ void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data) {
         }
         if (ok) {
             unsigned char *mold = image_sector(u->img, msec);
-            if (memcmp(mold, old, BS)==0) image_put(u->img, msec, data);
+            if (udf_mirror_block_ok(old, mold)) image_put(u->img, msec, data);
             free(mold);
         }
     }

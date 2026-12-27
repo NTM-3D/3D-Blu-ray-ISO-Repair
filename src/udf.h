@@ -143,6 +143,7 @@ void node_free(Node *n);
 uint64_t udf_sector_of(Udf *u, int ref, uint32_t lbn, int mirror);
 unsigned char *udf_read_blocks(Udf *u, int ref, uint32_t lbn, size_t count);
 int udf_sync_ok(Udf *u, int ref, uint32_t lbn);
+int udf_mirror_block_ok(const unsigned char *primary, const unsigned char *mirror);
 void udf_put_block(Udf *u, int ref, uint32_t lbn, const unsigned char *data);
 void udf_grow_iso(Udf *u, uint64_t needed_blocks, Report *rep);
 int udf_repair_overlapping_metadata(Udf *u, Report *rep);

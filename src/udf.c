@@ -216,6 +216,20 @@ static int pending_cmp(const void *a, const void *b) {
     return (x>y) - (x<y);
 }
 
+static uint64_t sector_hash(const unsigned char *data) { /* FNV-1a */
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i=0;i<BS;i++) h = (h ^ data[i]) * 0x100000001B3ULL;
+    return h;
+}
+
+/* Reads a sector of a file; anything beyond `size` reads as zero. */
+static int read_original(FILE *f, uint64_t size, uint64_t sec, unsigned char *out) {
+    memset(out,0,BS);
+    if (sec > UINT64_MAX/BS || sec*BS >= size) return 1;
+    size_t want = size - sec*BS < BS ? (size_t)(size - sec*BS) : BS;
+    return _fseeki64(f, (long long)(sec*BS), SEEK_SET) == 0 && fread(out,1,want,f) == want;
+}
+
 int image_apply(Image *img) {
     char jpath[4096];
     int path_len = snprintf(jpath, sizeof(jpath), "%s.udffix-undo", img->path);
@@ -226,38 +240,27 @@ int image_apply(Image *img) {
                  _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0)
         udf_error("Cannot create undo journal (%s); it may already exist.", jpath);
     FILE *j = _fdopen(fd, "wb");
-    if (!j) { _close(fd); udf_error("Cannot open undo journal."); }
-    if (fwrite(JOURNAL_MAGIC,1,8,j) != 8) { fclose(j); udf_error("Cannot write undo journal."); }
-    /* orig_size (8) + count (4) */
-    unsigned char hdr[12];
-    memcpy(hdr, &img->orig_size, 8);
-    uint32_t cnt = (uint32_t)img->pending_count;
-    memcpy(hdr+8, &cnt, 4);
-    if (fwrite(hdr,1,12,j) != 12) { fclose(j); udf_error("Cannot write undo journal."); }
+    if (!j) { _close(fd); remove(jpath); udf_error("Cannot open undo journal."); }
     qsort(img->pending, img->pending_count, sizeof(PendingSec), pending_cmp);
     index_rebuild(img);
-    for (size_t i=0;i<img->pending_count;i++) {
-        uint64_t sec = img->pending[i].sec;
-        if (fwrite(&sec,1,8,j) != 8) { fclose(j); udf_error("Cannot write undo journal."); }
-        /* read original sector */
-        unsigned char *old = xmalloc(BS);
-        uint64_t off = sec * BS;
-        size_t expected = off < img->orig_size
-            ? (size_t)((img->orig_size - off < BS) ? img->orig_size - off : BS) : 0;
-        if (expected && (_fseeki64(img->f, (long long)off, SEEK_SET) != 0 ||
-                         fread(old,1,expected,img->f) != expected)) {
-            free(old); fclose(j);
-            udf_error("Cannot read original sector %llu for undo journal.", (unsigned long long)sec);
-        }
-        if (expected < BS) memset(old+expected,0,BS-expected);
-        if (fwrite(old,1,BS,j) != BS) { free(old); fclose(j); udf_error("Cannot write undo journal."); }
-        free(old);
+    /* magic, original size (8), repaired size (8), count (4), then per sector:
+       number (8), hash of the repaired content (8), original content */
+    uint32_t cnt = (uint32_t)img->pending_count;
+    int ok = fwrite(JOURNAL_MAGIC,1,8,j) == 8 && fwrite(&img->orig_size,1,8,j) == 8 &&
+             fwrite(&img->size,1,8,j) == 8 && fwrite(&cnt,1,4,j) == 4;
+    for (size_t i=0; ok && i<img->pending_count; i++) {
+        uint64_t sec = img->pending[i].sec, hash = sector_hash(img->pending[i].data);
+        unsigned char old[BS];
+        ok = read_original(img->f, img->orig_size, sec, old) &&
+             fwrite(&sec,1,8,j) == 8 && fwrite(&hash,1,8,j) == 8 && fwrite(old,1,BS,j) == BS;
     }
-    if (fflush(j) != 0 || _commit(_fileno(j)) != 0) {
-        if (fclose(j) != 0) udf_error("Cannot close undo journal.");
-        udf_error("Cannot flush undo journal to disk.");
+    if (ok) ok = fflush(j) == 0 && _commit(_fileno(j)) == 0;
+    if (fclose(j) != 0) ok = 0;
+    if (!ok) {
+        /* The image is still untouched, so an incomplete journal has no use. */
+        remove(jpath);
+        udf_error("Cannot write the undo journal; the image was not changed.");
     }
-    fclose(j);
     /* write pending */
     for (size_t i=0;i<img->pending_count;i++) {
         if (_fseeki64(img->f, (long long)(img->pending[i].sec*BS), SEEK_SET) != 0 ||
@@ -288,30 +291,50 @@ int image_undo(const char *path) {
     FILE *j = fopen(jpath, "rb");
     if (!j) { udf_error("No undo journal found (%s).", jpath); }
     char magic[8];
-    if (fread(magic,1,8,j)!=8 || memcmp(magic,JOURNAL_MAGIC,8)!=0) { fclose(j); udf_error("Journal has invalid magic signature."); }
-    uint64_t orig_size; uint32_t n;
-    if (fread(&orig_size,1,8,j)!=8 || fread(&n,1,4,j)!=4) {
+    int v1 = 0;
+    if (fread(magic,1,8,j)!=8 || (memcmp(magic,JOURNAL_MAGIC,8)!=0 &&
+                                  !(v1 = memcmp(magic,JOURNAL_MAGIC_V1,8)==0))) {
+        fclose(j); udf_error("Journal has invalid magic signature.");
+    }
+    uint64_t orig_size, new_size = 0; uint32_t n;
+    if (fread(&orig_size,1,8,j)!=8 || (!v1 && fread(&new_size,1,8,j)!=8) || fread(&n,1,4,j)!=4) {
         fclose(j);
         udf_error("Journal is truncated.");
     }
+    typedef struct { uint64_t sec, hash; unsigned char data[BS]; } Rec;
     long long jpos = _ftelli64(j);
     _fseeki64(j, 0, SEEK_END);
     long long jend = _ftelli64(j);
     _fseeki64(j, jpos, SEEK_SET);
-    if (jend < jpos || (uint64_t)n > (uint64_t)(jend-jpos)/(8+BS)) {
+    if (jend < jpos || (uint64_t)n > (uint64_t)(jend-jpos)/((v1?8:16)+BS)) {
         fclose(j);
         udf_error("Journal is truncated.");
     }
-    /* read records */
-    typedef struct { uint64_t sec; unsigned char data[BS]; } Rec;
     Rec *recs = xmalloc((size_t)n*sizeof(Rec));
     for (uint32_t i=0;i<n;i++) {
-        if (fread(&recs[i].sec,1,8,j)!=8) { fclose(j); udf_error("Journal is truncated."); }
-        if (fread(recs[i].data,1,BS,j)!=BS) { fclose(j); udf_error("Journal is truncated."); }
+        recs[i].hash = 0;
+        if (fread(&recs[i].sec,1,8,j)!=8 || (!v1 && fread(&recs[i].hash,1,8,j)!=8) ||
+            fread(recs[i].data,1,BS,j)!=BS) { fclose(j); udf_error("Journal is truncated."); }
     }
     fclose(j);
     FILE *f = fopen(path, "r+b");
     if (!f) { udf_error("Cannot open ISO."); }
+    /* Every journaled sector must hold either the repaired or, after an
+       interrupted run, still the original content. Otherwise the journal
+       belongs to a different image. */
+    _fseeki64(f, 0, SEEK_END);
+    uint64_t cur_size = (uint64_t)_ftelli64(f);
+    int match = cur_size >= orig_size && (v1 || cur_size <= new_size);
+    for (uint32_t i=0; match && !v1 && i<n; i++) {
+        unsigned char cur[BS];
+        match = read_original(f, cur_size, recs[i].sec, cur) &&
+                (sector_hash(cur) == recs[i].hash || memcmp(cur,recs[i].data,BS) == 0);
+    }
+    if (!match) {
+        fclose(f);
+        udf_error("The undo journal does not belong to this image, or the image was changed since. Nothing was restored.");
+    }
+    if (v1) printf("Note: this journal was written by an older version and cannot be matched to the image.\n");
     for (uint32_t i=0;i<n;i++) {
         if (recs[i].sec <= UINT64_MAX / BS && recs[i].sec*BS < orig_size) {
             if (_fseeki64(f, (long long)(recs[i].sec*BS), SEEK_SET) != 0 ||

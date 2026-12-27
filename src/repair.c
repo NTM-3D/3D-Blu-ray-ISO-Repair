@@ -516,6 +516,29 @@ static Clpi *choose_dependent(Report *rep,PairArr *pairs,ClpiArr *clpi,const cha
 
 static int cmp_strp(const void *a,const void *b){ return strcmp(*(const char**)a,*(const char**)b); }
 
+/* Defects outside the SSIF pairs. They have no second copy to repair from. */
+static void check_clips(Udf *udf,DirList *streams,ClpiArr *clpi,PairArr *pairs,StrArr *ssif,Report *rep){
+    int wrong=0,missing=0;
+    for(size_t i=0;i<clpi->count;i++){
+        const char *stem=clpi->items[i].stem;
+        int in3d=0;
+        for(size_t k=0;k<rep->pairs_count && !in3d;k++) in3d=!strcasecmp(rep->pairs[k].stem,stem)||!strcasecmp(rep->pairs[k].dstem,stem);
+        if(in3d) continue;
+        Node *n=load_m2ts(udf,streams,stem);
+        if(!n) continue; /* discs do carry clip info without a stream */
+        if(!node_ok(udf,n,(uint64_t)clpi->items[i].c.pkts*PKT)){ wrong++; report_say(rep,"   2D clip %s.m2ts does not match its clip info",stem); }
+        node_free(n);
+    }
+    for(size_t i=0;i<pairs->count;i++){
+        int found=0;
+        for(size_t k=0;k<ssif->count && !found;k++) found=!strcasecmp(ssif->items[k],pairs->items[i].base);
+        for(size_t k=0;k<i && !found;k++) found=!strcasecmp(pairs->items[k].base,pairs->items[i].base);
+        if(!found){ missing++; report_say(rep,"   %s.ssif is missing",pairs->items[i].base); }
+    }
+    if(wrong) report_finding(rep,SEV_BROKEN,"%d 2D clip(s) are incomplete or do not match their clip info",wrong);
+    if(missing) report_finding(rep,SEV_BROKEN,"%d SSIF file(s) that 3D playlists need are missing",missing);
+}
+
 static Report *analyse_iso(Udf *udf, Options *opt) {
     Report *rep = report_create(opt->chatty);
     rep->metadata_repaired = udf_repair_overlapping_metadata(udf, rep);
@@ -727,7 +750,8 @@ static Report *analyse_iso(Udf *udf, Options *opt) {
     if(!opt->skip_compat) rep->anchors_repaired=udf_repair_end_anchors(udf);
 
     /* After planning, so that damage a repair takes care of does not count. */
-    check_image(udf,&streams_dir,!opt->no_data_check,rep);
+    check_image(udf,&streams_dir,opt->no_data_check?READ_NONE:opt->full_check?READ_ALL:READ_SAMPLES,rep);
+    check_clips(udf,&streams_dir,&clpi,&pairs,&ssif_stems,rep);
 
     for(size_t i=0;i<ssif_stems.count;i++) free(ssif_stems.items[i]);
     free(ssif_stems.items);
@@ -792,7 +816,7 @@ static void print_single(const char *path,Image *img,Report *rep,Options *opt){
     printf("%zu clips, %zu playlists, %zu 3D clip pairs.\n\n",rep->clips_scanned,rep->playlists_scanned,rep->pairs_count);
 
     for(size_t i=0;i<rep->findings_count;i++)
-        printf("%s: %s.\n",rep->findings[i].severity==SEV_LOST?"Unrecoverable":"Compatibility",rep->findings[i].text);
+        printf("%s: %s.\n",rep->findings[i].severity==SEV_LOST?"Unrecoverable":rep->findings[i].severity==SEV_BROKEN?"Broken":"Compatibility",rep->findings[i].text);
     for(size_t i=0;i<rep->findings_count;i++)
         if(rep->findings[i].severity==SEV_LOST){ printf("This image cannot be repaired; the disc has to be ripped again.\n"); break; }
     if(rep->metadata_repaired)
@@ -813,6 +837,8 @@ static void print_single(const char *path,Image *img,Report *rep,Options *opt){
         }
     }
     if(worst_severity(rep)<0) printf("No problems found.\n");
+    if(rep->plain_streams && !opt->realtime_streams)
+        printf("Note: %zu stream file(s) lack the RealtimeFile type that Blu-ray discs use; -realtime-streams sets it.\n",rep->plain_streams);
 
     if(img->pending_count==0) printf("\nNo changes were made.\n");
     else if(!opt->apply && !rep->problems) printf("\nRun again with -apply to write the repairs.\n");
@@ -848,12 +874,12 @@ static size_t set_realtime_stream_types(Udf *u, size_t *file_count, int patch) {
 
 /* Checks the staged repair against the image on disk before anything is
    written. Returns the expected file map, or NULL with the reason in msg. */
-static FileMap *verify_staged(const char *path,Udf *udf,Report *rep,char *msg,size_t msgsize){
+static FileMap *verify_staged(const char *path,Udf *udf,Options *opt,Report *rep,char *msg,size_t msgsize){
     ErrCtx *saved=g_err, local;
     FileMap *volatile map=NULL;
     volatile int ok=0;
     g_err=&local;
-    if(!setjmp(local.jb)){ map=filemap_create(udf); check_staged(path,udf,map,rep); ok=1; }
+    if(!setjmp(local.jb)){ map=filemap_create(udf); check_staged(path,udf,map,opt->apply||opt->full_check,rep); ok=1; }
     g_err=saved;
     if(ok) return map;
     snprintf(msg,msgsize,"%s",local.msg);
@@ -893,7 +919,7 @@ int run_single(const char *path, Options *opt) {
     FileMap *map=NULL;
     char msg[1024]="";
     if(img->pending_count && !rep->problems){
-        map=verify_staged(path,udf,rep,msg,sizeof(msg));
+        map=verify_staged(path,udf,opt,rep,msg,sizeof(msg));
         if(!map) rep->problems++;
     }
     print_single(path,img,rep,opt);
@@ -936,7 +962,7 @@ static void process_image(const char *path,Options *opt,FolderResult *r){
     char what[768]="", counts[512], msg[1024]="";
     FileMap *map=NULL;
     if(img->pending_count && !rep->problems){
-        map=verify_staged(path,udf,rep,msg,sizeof(msg));
+        map=verify_staged(path,udf,opt,rep,msg,sizeof(msg));
         if(!map) rep->problems++;
     }
     int blocking=report_blocking_count(rep);
@@ -977,6 +1003,7 @@ static int try_process_image(const char *path,Options *opt,FolderResult *r,char 
     if(!setjmp(local.jb)){ process_image(path,opt,r); ok=1; }
     g_err=saved;
     if(!ok) snprintf(msg,msgsize,"%s",local.msg);
+    image_close_all(); /* an error leaves images open */
     return ok;
 }
 

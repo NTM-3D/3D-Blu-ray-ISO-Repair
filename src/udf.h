@@ -15,7 +15,8 @@
 
 typedef struct { uint64_t sec; unsigned char data[BS]; } PendingSec;
 
-typedef struct {
+typedef struct Image {
+    struct Image *next; /* list of open images */
     char *path;
     FILE *f;
     uint64_t orig_size;
@@ -123,6 +124,7 @@ void udf_error(const char *fmt, ...);
 /* Image */
 Image *image_open(const char *path); /* read-only; image_apply reopens it for writing */
 void image_close(Image *img);
+void image_close_all(void);
 void image_grow(Image *img, uint64_t new_size);
 unsigned char *image_read(Image *img, uint64_t off, size_t n); /* caller frees */
 unsigned char *image_sector(Image *img, uint64_t sec);

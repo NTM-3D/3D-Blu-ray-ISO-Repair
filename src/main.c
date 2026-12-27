@@ -4,12 +4,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <windows.h>
 
 static const char *PROG = "3d_bluray_iso_repair_v" BR3D_VERSION ".exe";
 
 static void usage_line(FILE *out) {
     fprintf(out, "usage: %s [-h] [-help] [-apply] [-undo] [-order {DB,BD}] [-chatty] [-realtime-streams]\n", PROG);
-    fprintf(out, "       [-no-data-check] [-skip-compat] [-show-all] input\n");
+    fprintf(out, "       [-no-data-check] [-full-check] [-skip-compat] [-show-all] input\n");
 }
 
 static void banner(void) {
@@ -34,6 +35,7 @@ static void help(void) {
     printf("  -order {DB,BD}        Manually override chunk order (default: auto-detected)\n");
     printf("  -chatty               Show detailed technical output (single ISO mode)\n");
     printf("  -no-data-check        Skip all checks that read stream data\n");
+    printf("  -full-check           Read all stream data instead of samples (slow)\n");
     printf("  -skip-compat          Leave intact clips alone that differ only in extent layout\n");
     printf("  -realtime-streams     Set .m2ts/.ssif UDF file types to RealtimeFile (single ISO)\n");
     printf("  -show-all             In folder mode, also list ISOs that have no issues\n");
@@ -71,6 +73,8 @@ static int parse_args(int argc, char **argv, const char **input, Options *opt, i
             opt->chatty = 1;
         } else if (strcmp(a, "-no-data-check") == 0) {
             opt->no_data_check = 1;
+        } else if (strcmp(a, "-full-check") == 0) {
+            opt->full_check = 1;
         } else if (strcmp(a, "-skip-compat") == 0) {
             opt->skip_compat = 1;
         } else if (strcmp(a, "-realtime-streams") == 0) {
@@ -102,6 +106,11 @@ static int parse_args(int argc, char **argv, const char **input, Options *opt, i
             return 2;
         }
     }
+    if (opt->full_check && opt->no_data_check) {
+        usage_line(stderr);
+        fprintf(stderr, "%s: error: -full-check and -no-data-check exclude each other\n", PROG);
+        return 2;
+    }
     if (*input == NULL) {
         usage_line(stderr);
         fprintf(stderr, "%s: error: the following arguments are required: input\n", PROG);
@@ -110,7 +119,12 @@ static int parse_args(int argc, char **argv, const char **input, Options *opt, i
     return 0;
 }
 
+static UINT saved_cp;
+static void restore_cp(void) { SetConsoleOutputCP(saved_cp); }
+
 int main(int argc, char **argv) {
+    /* The manifest makes paths UTF-8; have the console show them as such. */
+    if ((saved_cp = GetConsoleOutputCP()) != 0 && SetConsoleOutputCP(CP_UTF8)) atexit(restore_cp);
     banner();
     Options opt;
     memset(&opt, 0, sizeof(opt));

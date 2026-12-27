@@ -35,6 +35,7 @@ struct Report {
     char **errors; size_t errors_count, errors_cap;
     RepairKindRec *rk; size_t rk_count, rk_cap;
     size_t clips_scanned, playlists_scanned;
+    size_t plain_streams; /* stream files without the RealtimeFile type */
     size_t decrypted; /* staged sectors that replace encrypted data */
     Finding *findings; size_t findings_count, findings_cap;
 };

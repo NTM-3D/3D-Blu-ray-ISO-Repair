@@ -30,3 +30,13 @@ BEGIN
         VALUE "Translation", 0x409, 0x4b0
     END
 END
+
+/* Use UTF-8 for file names, so that any path works (Windows 10 1903 and later). */
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST
+BEGIN
+    "<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>"
+    "<assembly xmlns=""urn:schemas-microsoft-com:asm.v1"" manifestVersion=""1.0"">"
+    "<application xmlns=""urn:schemas-microsoft-com:asm.v3""><windowsSettings>"
+    "<activeCodePage xmlns=""http://schemas.microsoft.com/SMI/2019/WindowsSettings"">UTF-8</activeCodePage>"
+    "</windowsSettings></application></assembly>"
+END

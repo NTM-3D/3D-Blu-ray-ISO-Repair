@@ -67,11 +67,14 @@ void seal(unsigned char *buf, size_t crclen) {
 }
 
 /* Image */
+static Image *g_images;
 Image *image_open(const char *path) {
     Image *img = xmalloc(sizeof(Image));
     memset(img,0,sizeof(Image));
     img->path = strdup(path);
     img->f = fopen(path, "rb");
+    img->next = g_images;
+    g_images = img;
     if (!img->f) { udf_error("Cannot open %s", path); }
     if (_fseeki64(img->f, 0, SEEK_END) != 0) udf_error("Cannot determine image size.");
     long long length = _ftelli64(img->f);
@@ -83,6 +86,9 @@ Image *image_open(const char *path) {
 
 void image_close(Image *img) {
     if (!img) return;
+    Image **p = &g_images;
+    while (*p && *p != img) p = &(*p)->next;
+    if (*p) *p = img->next;
     if (img->f) fclose(img->f);
     free(img->pending);
     free(img->index);
@@ -90,6 +96,10 @@ void image_close(Image *img) {
     free(img->cache_tag);
     free(img->path);
     free(img);
+}
+
+void image_close_all(void) {
+    while (g_images) image_close(g_images);
 }
 
 void image_grow(Image *img, uint64_t new_size) {
